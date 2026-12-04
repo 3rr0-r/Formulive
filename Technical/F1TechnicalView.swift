@@ -118,6 +118,8 @@ struct F1TechnicalView: View {
     @Environment(\.appBottomControlsOffset) private var appBottomControlsOffset
     private let technicalHorizontalMargin: CGFloat = 8
     private let technicalTopMargin: CGFloat = 4
+    /// Barre latérale (Duo) : même marge que les autres pages, mesurée depuis le coin de l'écran.
+    @Environment(\.appDuoControlsMargin) private var duoMargin
     private let technicalBottomMargin: CGFloat = 16
     var isActive: Bool = true
     var showsTimeline: Bool = TechnicalTimelineSettings.isVisible
@@ -164,11 +166,11 @@ struct F1TechnicalView: View {
             || (entrance.calendarResolved && puInventory.events.isEmpty)
         let updatesReady = puInventory.selectedEventID == nil
             || updatesState.available || updatesState.error != nil
-        return isActive && scenePhase == .active && sceneState.package != nil
+        return isActive && scenePhase != .background && sceneState.package != nil
             && timelineReady && updatesReady
     }
     private var canAdvanceEntrance: Bool {
-        isActive && scenePhase == .active && sceneState.package != nil
+        isActive && scenePhase != .background && sceneState.package != nil
     }
     private var displayedUnchangedPartsOpacity: CGFloat {
         let destination: CGFloat = updatesState.available ? CGFloat(translucentOpacity) : 1
@@ -176,7 +178,8 @@ struct F1TechnicalView: View {
     }
     var body: some View {
         VStack(spacing: 0) {
-            header
+            // Au-dessus de la zone voiture (qui peut déborder sous la barre latérale) : les boutons restent atteignables.
+            header.zIndex(1)
             if let error = dataError ?? sceneState.error {
                 ContentUnavailableView {
                     Label(TechnicalL10n.string("Unable to load"), systemImage: "exclamationmark.triangle")
@@ -187,7 +190,9 @@ struct F1TechnicalView: View {
                     }
                 }
             } else if let document, let team {
+                // Barre latérale : la voiture passe sous la barre au lieu d'être coupée par une bande noire.
                 carArea(document: document, team: team)
+                    .ignoresSafeArea(.container, edges: usesVerticalToolbar ? .trailing : [])
             } else {
                 Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -297,7 +302,6 @@ struct F1TechnicalView: View {
                 // Keep the loading slot mounted: background refreshes must not
                 // shift the title or animate the geometry of the glass controls.
                 TechnicalLoadingOrb(isLoading: technicalLoading)
-                Text(TechnicalL10n.string("Technical")).font(.largeTitle.bold())
                 Spacer(minLength: 8)
                 if usesVerticalToolbar, let team {
                     Text(updatesState.available ? updateCountLabel(team.updates.count) : "—")
@@ -309,6 +313,10 @@ struct F1TechnicalView: View {
                 }
                 powerUnitsButtonPlaceholder(.powerUnits)
             }
+            // Barre latérale : cette rangée (état de chargement, nombre de mises à jour) ne réserve plus de hauteur ;
+            // le sélecteur d'écurie remonte dans le coin haut gauche.
+            .frame(height: usesVerticalToolbar ? 0 : nil, alignment: .top)
+            .allowsHitTesting(!usesVerticalToolbar)
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.frame(in: .named("technical-screen")).maxY
             } action: { value in
@@ -317,18 +325,24 @@ struct F1TechnicalView: View {
             if usesVerticalToolbar {
                 duoHeader
             } else {
+                // Sans titre, les rangées remontent en vue normale et reprennent leur place d'origine en vue PU.
+                VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
+                    // Bouton PU en haut à droite (même place qu'en vue PU), sélecteur d'écurie juste à sa gauche.
+                    Spacer(minLength: 0)
                     if let document, let team {
                         teamSelector(document: document, team: team)
                             .frame(width: teamButtonWidth(team.name))
-                            .padding(.leading, teamLeadingInset)
+                            .offset(y: -58)
                             .appControlEntrance(isVisible: entrance.controlsVisible, index: 0)
                             .allowsHitTesting(entrance.isComplete)
                             .accessibilityHidden(!entrance.isComplete)
                     }
-                    Spacer(minLength: 0)
+                    powerUnitsButtonPlaceholder(.car).offset(y: -58)
+                }
+                // Premier pilote : à sa place d'origine (extrémité droite de la rangée), non remonté.
+                .overlay(alignment: .trailing) {
                     ZStack(alignment: .trailing) {
-                        powerUnitsButtonPlaceholder(.car)
                         pilotButton(at: 0)
                             .frame(width: pilotControlWidth * CGFloat(puInventory.progress))
                             .clipped()
@@ -375,6 +389,7 @@ struct F1TechnicalView: View {
                             Text(updatesState.available ? updateCountLabel(team.updates.count) : "—")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                                .padding(.trailing, 8)
                                 .opacity(Double(1 - puInventory.progress))
                                 .accessibilityHidden(puInventory.isVisible)
                         }
@@ -386,10 +401,11 @@ struct F1TechnicalView: View {
                             .accessibilityHidden(!puInventory.isVisible)
                     }
                 }
+                }
             }
         }
-        .padding(.horizontal, technicalHorizontalMargin)
-        .padding(.top, technicalTopMargin)
+        .padding(.horizontal, usesVerticalToolbar ? duoMargin : technicalHorizontalMargin)
+        .padding(.top, usesVerticalToolbar ? max(0, duoMargin - 10) : technicalTopMargin)
         .padding(.bottom, 8)
         .overlayPreferenceValue(TechnicalPUButtonAnchors.self) { anchors in
             GeometryReader { geometry in
@@ -424,7 +440,8 @@ struct F1TechnicalView: View {
                     teamSelector(document: document, team: team)
                         .frame(width: teamButtonWidth(team.name))
                         .appControlEntrance(isVisible: entrance.controlsVisible, index: 0)
-                        .allowsHitTesting(entrance.isComplete)
+                        // Utilisable dès que le bouton apparaît : il n'a pas à attendre la fin de l'entrée de la voiture.
+                        .allowsHitTesting(entrance.controlsVisible)
                 }
                 HStack(spacing: 8) {
                     pilotButton(at: 0).frame(width: driverWidth)
@@ -562,7 +579,7 @@ struct F1TechnicalView: View {
         // Two 8-point gaps, colour dot, chevron and horizontal capsule padding.
         let adornments = CGFloat(9 + 16 + 26) + teamNameFontSize * 0.7
         let natural = nameWidth + adornments + 1
-        let available = max(0, teamRowWidth - teamLeadingInset - teamTrailingWidth - 24)
+        let available = max(0, teamRowWidth - 48 - teamTrailingWidth - 36)
         return min(natural, available)
     }
 
@@ -597,7 +614,9 @@ struct F1TechnicalView: View {
     }
 
     private func teamMenuTitle(_ item: TechnicalFIAUpdatesTeam) -> String {
-        let title = updatesState.available ? item.name + " · " + updateCountLabel(item.updates.count) : item.name
+        // Menu latéral étroit : « 2 updates » ferait passer les lignes à la ligne et la liste déborderait de l'écran.
+        let count = usesVerticalToolbar ? String(item.updates.count) : updateCountLabel(item.updates.count)
+        let title = updatesState.available ? item.name + " · " + count : item.name
         return title.replacingOccurrences(of: " ", with: "\u{00A0}")
     }
 
@@ -1169,7 +1188,7 @@ private struct TechnicalLoadingOrb: View {
         ZStack {
             if isLoading {
                 ThinkingOrb(state: .working, size: .px20, theme: .dark,
-                            paused: scenePhase != .active, displaySize: 24)
+                            paused: scenePhase == .background, displaySize: 24)
                     .transition(.opacity)
             }
         }
@@ -1298,7 +1317,8 @@ private extension View {
 
 @available(iOS 27.1, *)
 private struct TechnicalDuoToolbarModifier<Tools: View, Bottom: View>: ViewModifier {
-    @Environment(\.toolbarVerticalEdge) private var verticalEdge
+    @Environment(\.appVerticalEdge) private var verticalEdge
+    @Environment(\.toolbarVerticalEdge) private var systemEdge
     @Binding var isVertical: Bool
     let isActive: Bool
     let revision: String
@@ -1308,6 +1328,7 @@ private struct TechnicalDuoToolbarModifier<Tools: View, Bottom: View>: ViewModif
 
     func body(content: Content) -> some View {
         content
+            .ignoresSafeArea(.container, edges: systemEdge != nil ? [.top, .bottom] : [])
             .preference(key: AppVerticalToolbarContentKey.self,
                         value: verticalEdge != nil && isActive
                             ? AppVerticalToolbarContent(revision: revision, view: AnyView(tools()),

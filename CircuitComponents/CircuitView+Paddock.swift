@@ -5,51 +5,6 @@ import UIKit
 import CryptoKit
 
 extension CircuitView {
-    func circuitInfoCard(
-        _ circuit: FIACircuit
-    ) -> some View {
-        CircuitFactsInfographic(
-            circuit: circuit,
-            facts: circuitFactsByID[circuitIdentifier(circuit)],
-            loadingError: circuitFactsError,
-            detent: $circuitInfoDetent
-        )
-    }
-
-    @MainActor
-    func loadInfographicStatistics(for circuits: [FIACircuit]) {
-        do {
-            let catalog: CircuitFactsCollection
-            if let cached = circuitFactsCatalog {
-                catalog = cached
-            } else {
-                catalog = try CircuitFactsLoader.load()
-                circuitFactsCatalog = catalog
-            }
-
-            var prepared: [String: CircuitFactsSnapshot] = [:]
-            for circuit in circuits {
-                guard let record = CircuitFactsLoader.matching(
-                    circuit,
-                    in: catalog
-                ) else { continue }
-
-                prepared[circuitIdentifier(circuit)] = CircuitFactsSnapshot(
-                    record: record,
-                    upToYear: circuit.metadata.year,
-                    sourceSeason: catalog.season
-                )
-            }
-            circuitFactsByID = prepared
-            circuitFactsError = nil
-        } catch {
-            // Statistics errors do not prevent the circuit from rendering.
-            // No Melbourne constants are used as a fallback for another track.
-            circuitFactsByID = [:]
-            circuitFactsError = "Unable to load circuitinfos.json: "
-                + error.localizedDescription
-        }
-    }
 
     // ========================================================
     // MARK: - FILTER ANIMATIONS
@@ -153,18 +108,6 @@ extension CircuitView {
         }
     }
 
-    func sleepForTransition(_ duration: Double) async throws {
-        guard duration > 0 else { return }
-
-        try await Task.sleep(
-            nanoseconds:
-                UInt64(
-                    duration
-                    * 1_000_000_000
-                )
-        )
-    }
-
     // ========================================================
     // MARK: - PADDOCK OPEN / CLOSE
     // ========================================================
@@ -227,8 +170,9 @@ extension CircuitView {
     // MARK: - PADDOCK DRAG
     // ========================================================
 
+    /// `translation` : déplacement horizontal depuis le début du glissement (vue 2D ou 3D).
     func updatePaddockDrag(
-        _ value: DragGesture.Value,
+        translation: CGFloat,
         size: CGSize
     ) {
         guard let facilities = pitFacilities,
@@ -249,7 +193,7 @@ extension CircuitView {
             dragStartPanX = paddockPanX
         }
 
-        let rawPosition = dragStartPanX + value.translation.width
+        let rawPosition = dragStartPanX + translation
 
         let newPosition = rubberBandedPan(
             rawPosition,
@@ -266,7 +210,8 @@ extension CircuitView {
     }
 
     func endPaddockDrag(
-        _ value: DragGesture.Value,
+        translation: CGFloat,
+        predicted: CGFloat,
         size: CGSize
     ) {
         guard let facilities = pitFacilities,
@@ -283,12 +228,9 @@ extension CircuitView {
             return
         }
 
-        let momentum = (
-            value.predictedEndTranslation.width
-            - value.translation.width
-        ) * 0.22
+        let momentum = (predicted - translation) * 0.22
 
-        let projected = dragStartPanX + value.translation.width + momentum
+        let projected = dragStartPanX + translation + momentum
         let target = min(max(projected, -metrics.maxPanX), metrics.maxPanX)
 
         isDraggingPaddock = false
@@ -336,7 +278,7 @@ extension CircuitView {
     }
 
     // ========================================================
-    // MARK: - OPENF1 TEAM COLORS
+    // MARK: - TEAM COLORS
     // ========================================================
 
 }

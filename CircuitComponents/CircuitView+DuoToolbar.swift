@@ -116,6 +116,8 @@ extension CircuitView {
         parts.append(String(describing: playbackSpeed))
         parts.append(String(describing: isSpeedEditorOpen))
         parts.append(String(describing: followsSessionLive))
+        parts.append(String(describing: liveStatus))
+        parts.append(String(describing: liveVideoDelay))
         parts.append(String(describing: isScrubbingSession))
         parts.append(String(describing: sessionTimelineBounds))
         parts.append(String(describing: replayDataStart))
@@ -168,6 +170,12 @@ extension CircuitView {
                 }
                 .circuitDuoCommandEntrance(isVisible: haveCircuitDuoControlsAppeared && circuitCommandsAreVisible, index: 1)
                 .modifier(CircuitDuoMenuAvoidance(bottom: bounds.upperBound))
+            }
+
+            if sessionShowsReturnToLive {
+                returnToLiveButton(bounds: nil)
+                    .circuitDuoCommandEntrance(isVisible: haveCircuitDuoControlsAppeared && circuitCommandsAreVisible, index: 1)
+                    .modifier(CircuitDuoMenuAvoidance(bottom: bounds.upperBound))
             }
 
             if activeSessionPanel == .media, circuitCommandsAreVisible {
@@ -314,10 +322,6 @@ extension CircuitView {
                     avoidanceBottom: avoidanceBottom) { toggleSessionPlayback() }
             }
             .disabled(loadedSessionTimelineBounds == nil || isLoadingCars)
-            if sessionShowsReturnToLive {
-                circuitDuoMediaButton("record.circle", label: "Return to live",
-                    avoidanceBottom: avoidanceBottom) { returnToSessionLive() }
-            }
             Group {
                 if isSpeedEditorOpen {
                     CircuitVerticalSpeedSlider(speed: playbackSpeedBinding)
@@ -379,7 +383,9 @@ extension CircuitView {
                             // Ne pas ajouter un espacement qui réduirait 3D
                             // alors que son slot tient entièrement à l'écran.
                             VStack(spacing: 0) {
-                                Spacer(minLength: max(0, height - footerSpace - 44 - 28))
+                                // En 3D, le bouton d'éclairage s'ajoute sous « 2D » : deux boutons à loger.
+                                Spacer(minLength: max(0, height - footerSpace
+                                    - (circuitSceneMode == .threeD ? 98 : 44) - 28))
                                 circuitSceneModeButton.appHapticTap()
                                     .circuitDuoCommandEntrance(
                                         isVisible: haveCircuitDuoControlsAppeared && circuitCommandsAreVisible, index: 0)
@@ -432,7 +438,8 @@ extension View {
 
 @available(iOS 27.1, *)
 private struct CircuitDuoToolbarModifier<Tools: View>: ViewModifier {
-    @Environment(\.toolbarVerticalEdge) private var verticalEdge
+    @Environment(\.appVerticalEdge) private var verticalEdge
+    @Environment(\.toolbarVerticalEdge) private var systemEdge
     @Binding var isVertical: Bool
     let isActive: Bool
     let revision: String
@@ -444,9 +451,10 @@ private struct CircuitDuoToolbarModifier<Tools: View>: ViewModifier {
                 // La toolbar est latérale : aucune réserve haute de barre
                 // horizontale ne doit s'ajouter à la marge commune des listes.
                 // Les marges explicites protègent les commandes en haut/bas.
+                // Sur iPad, la barre d'état reste en haut : sa zone sûre est conservée.
                 content
                     .environment(\.circuitDuoClearGlass, true)
-                    .ignoresSafeArea(.container, edges: [.top, .bottom])
+                    .ignoresSafeArea(.container, edges: systemEdge != nil ? [.top, .bottom] : [])
             } else {
                 content
             }

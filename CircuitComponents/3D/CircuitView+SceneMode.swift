@@ -22,6 +22,7 @@ extension CircuitView {
             prototype3DWasRequested = true
             circuitSceneMode = .preparingThreeD
         } else if circuitSceneMode == .threeD {
+            // L'inclinaison remonte en 3D ; le rendu confirme le plat, puis fondu court vers la 2D.
             circuitSceneMode = .returningToTwoD
         } else if circuitSceneMode == .returningToTwoD {
             circuitSceneMode = .threeD
@@ -129,12 +130,14 @@ extension CircuitView {
                     .accessibilityLabel(M3DWeatherText.text("Lighting and weather"))
                     .accessibilityValue(CircuitL10n.text(realisticSunlight ? "Enabled" : "Disabled"))
                     .help(M3DWeatherText.text("Lighting and weather"))
-                    .popover(isPresented: $isSolarTimePresented, arrowEdge: .trailing) {
+                    .sheet(isPresented: $isSolarTimePresented) {
                         M3DSolarTimeControls(isEnabled: $realisticSunlight, clock: solarClock,
                             circuit: displayedCircuit,
                             referenceDate: { visiblePlaybackDate(at: Date()) ?? selectedCircuitSession?.startDate ?? Date() },
                             dismiss: { isSolarTimePresented = false })
-                            .presentationCompactAdaptation(.popover)
+                            .presentationDetents([.height(350), .height(500)])
+                            .presentationDragIndicator(.visible)
+                            .presentationBackgroundInteraction(.enabled)
                     }
                 }
             }

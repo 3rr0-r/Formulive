@@ -23,6 +23,7 @@ extension CircuitView {
             stintsLoaded = false; pitsLoaded = false
             playbackSessionIdentity = nil
             playbackSourceSessionIdentity = nil
+            liveFeed = nil; liveStatus = nil
             historicalProgress.reset()
             carSamples = [:]; replayDataStart = nil; replayDataEnd = nil; replayScrubRange = nil
             carReplayError = nil; carLoadProgress = nil
@@ -63,6 +64,8 @@ extension CircuitView {
             sessionStints = []; sessionPits = []; sessionTelemetry = [:]
             stintsLoaded = false; pitsLoaded = false
             playbackSessionIdentity = session.id
+            liveFeed = nil; liveStatus = nil
+            liveVideoDelay = 0
             historicalProgress.reset()
             carSamples = [:]; replayDataStart = nil; replayDataEnd = nil; replayScrubRange = nil
             carReplayError = nil; carLoadProgress = nil
@@ -108,6 +111,8 @@ extension CircuitView {
             Task { await CircuitLocalHTTP.shared.endSession(network: scope.network) }
             if playbackRequestScope?.id == scope.id { playbackRequestScope = nil }
         }
+        if await runLiveSession(session, scope: scope, locations: locations) { return }
+        guard !Task.isCancelled, playbackRequestScope?.id == scope.id else { return }
         var archiveRetryDelay: Double = 10
         while !resumesBufferedSession {
             do {
@@ -122,19 +127,16 @@ extension CircuitView {
                 carReplayError = error.localizedDescription
                 replayError = error.localizedDescription
                 isLoadingCars = false
-                if !CircuitDataPolicy.allowsOpenF1Fallback {
-                    // Retry source availability, not missing local calibration.
-                    guard let routing = error as? CircuitSourceRoutingError,
-                          case .archivesOnly = routing else { return }
-                    #if DEBUG
-                    print("Circuit initial data: archives unavailable; retry in \(Int(archiveRetryDelay)) s")
-                    #endif
-                    do { try await Task.sleep(for: .seconds(archiveRetryDelay)) } catch { return }
-                    guard !Task.isCancelled, playbackRequestScope?.id == scope.id else { return }
-                    archiveRetryDelay = min(archiveRetryDelay * 2, CIRCUIT_METADATA_RETRY_MAX_SECONDS)
-                    continue
-                }
-                break
+                // Retry source availability, not missing local calibration.
+                guard let routing = error as? CircuitSourceRoutingError,
+                      case .archivesOnly = routing else { return }
+                #if DEBUG
+                print("Circuit initial data: archives unavailable; retry in \(Int(archiveRetryDelay)) s")
+                #endif
+                do { try await Task.sleep(for: .seconds(archiveRetryDelay)) } catch { return }
+                guard !Task.isCancelled, playbackRequestScope?.id == scope.id else { return }
+                archiveRetryDelay = min(archiveRetryDelay * 2, CIRCUIT_METADATA_RETRY_MAX_SECONDS)
+                continue
             }
         }
         await withTaskCancellationHandler {
@@ -163,7 +165,8 @@ extension CircuitView {
         guard playbackRequestScope?.id == scope.id else { return }
         scope.cancel()
         playbackSessionIdentity = nil
-        // Clear all mutable session data before any OpenF1 response is accepted.
+        liveFeed = nil; liveStatus = nil
+        // Clear all mutable session data before any new response is accepted.
         carSamples = [:]; carLoadedRanges = []; carLoadedMinuteIndices = []
         replayDataStart = nil; replayDataEnd = nil; replayScrubRange = nil
         replayDrivers = []; replayPositions = [:]; replayStartingGrid = [:]
@@ -186,20 +189,19 @@ extension CircuitView {
     func loadInitialPlayback(_ session: CircuitSessionOption, scope: CircuitDataRequestScope,
         timing: CircuitFollowTimingService, locations: CircuitLocationService) async throws {
         guard let start = session.startDate, let circuit = displayedCircuit ?? selectedCircuit else { return }
-        let base = CircuitOpenF1Config.baseURL
-        let token = CircuitOpenF1Config.accessToken
-        let race = ["race", "sprint"].contains(session.session_name.lowercased())
-        replayDrivers = try await timing.drivers(session: session.id, baseURL: base, token: token)
+        let base = CircuitLiveTimingConfig.baseURL
+        let race = session.isRace
+        replayDrivers = try await timing.drivers(session: session.id, baseURL: base)
         updateTeamColoursFromReplay()
         try Task.checkCancellation()
         guard playbackRequestScope?.id == scope.id else { throw CancellationError() }
         if race {
             do {
-                let grid = try await timing.startingGrid(session: session.id, baseURL: base, token: token)
+                let grid = try await timing.startingGrid(session: session.id, baseURL: base)
                 replayStartingGrid = Dictionary(grid.map { ($0.driver_number, $0.position) },
                     uniquingKeysWith: { _, new in new })
                 replayRaceStart = try await timing.raceStart(session: session.id,
-                    notBefore: start, baseURL: base, token: token)
+                    notBefore: start, baseURL: base)
             } catch {
                 if await CircuitLocalHTTP.shared.needsSourceRestart(network: scope.network) { throw error }
                 try Task.checkCancellation()
@@ -221,7 +223,7 @@ extension CircuitView {
         guard end > opening else { return }
         let samples = try await locations.fetch(session: session.id, driver: nil,
             after: opening.addingTimeInterval(-1), before: end.addingTimeInterval(0.001),
-            transform: transform, baseURL: base, token: token)
+            transform: transform, baseURL: base)
         try Task.checkCancellation()
         guard playbackRequestScope?.id == scope.id else { throw CancellationError() }
         mergeCarSamples(samples)
@@ -238,13 +240,13 @@ extension CircuitView {
         }
         // Starting order and gaps are available before the background histories.
         let positions = try await timing.positions(session: session.id,
-            after: opening.addingTimeInterval(-60), before: end, baseURL: base, token: token)
+            after: opening.addingTimeInterval(-60), before: end, baseURL: base)
         mergeReplayPositions(positions)
         replayLastUpdate = end
         if race {
             do {
                 let gaps = try await timing.intervals(session: session.id,
-                    after: opening.addingTimeInterval(-60), before: end, baseURL: base, token: token)
+                    after: opening.addingTimeInterval(-60), before: end, baseURL: base)
                 mergeTimingIntervals(gaps)
                 if let tyres = try await timing.tyres(session: session.id, baseURL: base) {
                     try Task.checkCancellation()
@@ -252,7 +254,7 @@ extension CircuitView {
                     sessionTyres = Dictionary(grouping: tyres, by: \.driver)
                     nativeTyresLoaded = true
                 }
-                sessionStints = try await timing.stints(session: session.id, baseURL: base, token: token)
+                sessionStints = try await timing.stints(session: session.id, baseURL: base)
                 stintsLoaded = true
             } catch {
                 if await CircuitLocalHTTP.shared.needsSourceRestart(network: scope.network) { throw error }
@@ -284,7 +286,7 @@ extension CircuitView {
             let publishesTime = isCircuitInfoPresented || followedDriverNumber != nil
             if !isScrubbingSession, !isLoadingCars, let end = replayDataEnd {
                 if followsSessionLive {
-                    let ended = !session.isLive(at: now)
+                    let ended = !isSessionLive(session, at: now)
                     if publishesTime || ended {
                         publishReplayAnchor(livePlaybackDate(at: now) ?? end, at: now)
                     }
@@ -301,9 +303,12 @@ extension CircuitView {
                         publishReplayAnchor(min(next, end), at: now)
                     }
                     if next >= end {
-                        if session.isLive(at: now) {
-                            followsSessionLive = true
-                            playbackSpeed = 1
+                        if isSessionLive(session, at: now) {
+                            // Avec un retard vidéo, atteindre le bord n'annule pas l'avance choisie.
+                            if liveVideoDelay == 0 {
+                                followsSessionLive = true
+                                playbackSpeed = 1
+                            }
                         }
                         else if carDownloadComplete { isSessionPlaying = false }
                     }
@@ -340,12 +345,12 @@ extension CircuitView {
         var lastGridCheck = Date.distantPast
         var checkedRaceStart = replayRaceStart != nil
         var lastRaceStartCheck = Date.distantPast
-        let race = ["race", "sprint"].contains(session.session_name.lowercased())
+        let race = session.isRace
         while !Task.isCancelled && selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id {
             do {
                 if !fetchedDrivers {
                     let drivers = try await followTimingService.drivers(session: session.id,
-                        baseURL: CircuitOpenF1Config.baseURL, token: CircuitOpenF1Config.accessToken)
+                        baseURL: CircuitLiveTimingConfig.baseURL)
                     try Task.checkCancellation()
                     guard selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id else { return }
                     replayDrivers = drivers
@@ -357,7 +362,7 @@ extension CircuitView {
                     // pre-start position messages define the starting order.
                     do {
                         let grid = try await followTimingService.startingGrid(session: session.id,
-                            baseURL: CircuitOpenF1Config.baseURL, token: CircuitOpenF1Config.accessToken)
+                            baseURL: CircuitLiveTimingConfig.baseURL)
                         try Task.checkCancellation()
                         guard selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id else { return }
                         replayStartingGrid = Dictionary(grid.map { ($0.driver_number, $0.position) },
@@ -374,8 +379,7 @@ extension CircuitView {
                    now.timeIntervalSince(lastRaceStartCheck) >= 5 {
                     do {
                         let start = try await followTimingService.raceStart(session: session.id,
-                            notBefore: session.startDate, baseURL: CircuitOpenF1Config.baseURL,
-                            token: CircuitOpenF1Config.accessToken)
+                            notBefore: session.startDate, baseURL: CircuitLiveTimingConfig.baseURL)
                         try Task.checkCancellation()
                         guard selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id else { return }
                         replayRaceStart = start
@@ -396,7 +400,7 @@ extension CircuitView {
                 let upper = min(final, (replayLastUpdate ?? session.startDate ?? now).addingTimeInterval(180))
                 let updates = try await followTimingService.positions(session: session.id,
                     after: after, before: upper,
-                    baseURL: CircuitOpenF1Config.baseURL, token: CircuitOpenF1Config.accessToken)
+                    baseURL: CircuitLiveTimingConfig.baseURL)
                 try Task.checkCancellation()
                 guard selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id else { return }
                 mergeReplayPositions(updates)

@@ -197,19 +197,26 @@ struct AppHapticMenuItem {
     let id: String
     let title: String
     let symbol: String?
+    /// Couleur du symbole (sinon celle du texte) et description lue à la place de la couleur.
+    var symbolTint: UIColor? = nil
+    var symbolLabel: String? = nil
     let selected: Bool
     let enabled: Bool
     let children: [AppHapticMenuItem]?
     let action: (() -> Void)?
+    /// Le menu reste ouvert après le choix (fermé par un appui à l'extérieur ou après 5 s d'inactivité).
+    let keepsPresented: Bool
 
-    init(id: String, title: String, symbol: String? = nil, selected: Bool = false,
-         enabled: Bool = true, action: @escaping () -> Void) {
+    init(id: String, title: String, symbol: String? = nil, symbolTint: UIColor? = nil,
+         symbolLabel: String? = nil, selected: Bool = false,
+         enabled: Bool = true, keepsPresented: Bool = false, action: @escaping () -> Void) {
         self.id = id; self.title = title; self.symbol = symbol
-        self.selected = selected; self.enabled = enabled
+        self.symbolTint = symbolTint; self.symbolLabel = symbolLabel
+        self.selected = selected; self.enabled = enabled; self.keepsPresented = keepsPresented
         children = nil; self.action = action
     }
     private init(section id: String, children: [AppHapticMenuItem]) {
-        self.id = id; title = ""; symbol = nil; selected = false; enabled = true
+        self.id = id; title = ""; symbol = nil; selected = false; enabled = true; keepsPresented = false
         self.children = children; action = nil
     }
     static func section(_ id: String, _ children: [AppHapticMenuItem]) -> Self {
@@ -229,11 +236,14 @@ struct AppHapticMenu<Label: View>: View {
         self.items = items; self.accessibilityTitle = accessibilityTitle
         self.label = label()
     }
+    @State private var isOpen = false
     var body: some View {
+        // Le bouton source disparaît pendant que le menu est ouvert (le menu natif s'y déploie).
         label.accessibilityHidden(true)
+            .opacity(isOpen ? 0 : 1)
             .overlay {
                 AppHapticMenuControl(items: items, title: accessibilityTitle,
-                    enabled: isEnabled, interactions: interactions)
+                    enabled: isEnabled, interactions: interactions, onOpenChange: { isOpen = $0 })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
     }
@@ -244,6 +254,7 @@ private struct AppHapticMenuControl: UIViewRepresentable {
     let title: String
     let enabled: Bool
     let interactions: AppMenuInteractionCoordinator
+    let onOpenChange: (Bool) -> Void
     func makeUIView(context: Context) -> AppHapticMenuButton {
         let button = AppHapticMenuButton(type: .custom)
         button.showsMenuAsPrimaryAction = true
@@ -253,6 +264,7 @@ private struct AppHapticMenuControl: UIViewRepresentable {
         return button
     }
     func updateUIView(_ button: AppHapticMenuButton, context: Context) {
+        button.onOpenChange = onOpenChange
         button.configure(items: items, title: title, enabled: enabled, interactions: interactions)
     }
     static func dismantleUIView(_ button: AppHapticMenuButton, coordinator: Void) {
@@ -267,6 +279,8 @@ private final class AppHapticMenuButton: UIButton, AppMenuDefersCollapse {
     private var menuActive = false
     private var menuInteractions: AppMenuInteractionCoordinator?
     private var token: UUID?
+    private var idleTask: Task<Void, Never>?
+    var onOpenChange: ((Bool) -> Void)?
 
     func configure(items: [AppHapticMenuItem], title: String, enabled: Bool,
                    interactions: AppMenuInteractionCoordinator) {
@@ -295,8 +309,17 @@ private final class AppHapticMenuButton: UIButton, AppMenuDefersCollapse {
                 return UIMenu(options: .displayInline, children: elements(children))
             }
             let id = row.id
-            return UIAction(title: row.title, image: row.symbol.flatMap { UIImage(systemName: $0) },
-                attributes: row.enabled ? [] : [.disabled], state: row.selected ? .on : .off) { [weak self] _ in
+            var image = row.symbol.flatMap { UIImage(systemName: $0) }
+            if let tint = row.symbolTint { image = image?.withTintColor(tint, renderingMode: .alwaysOriginal) }
+            image?.accessibilityLabel = row.symbolLabel
+            return UIAction(title: row.title, image: image,
+                attributes: {
+                    var a: UIMenuElement.Attributes = []
+                    if !row.enabled { a.insert(.disabled) }
+                    if row.keepsPresented { a.insert(.keepsMenuPresented) }
+                    return a
+                }(),
+                state: row.selected ? .on : .off) { [weak self] _ in
                 self?.choose(id)
             }
         }
@@ -313,24 +336,47 @@ private final class AppHapticMenuButton: UIButton, AppMenuDefersCollapse {
         // The row action fires even when it is already selected.
         AppHaptics.shared.play(.menuSelection)
         item.action?()
+        guard item.keepsPresented else { return }
+        // Menu resté ouvert : rafraîchit les coches une fois l'état SwiftUI propagé, et relance les 5 s d'inactivité.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard let self, self.menuActive else { return }
+            self.contextMenuInteraction?.updateVisibleMenu { _ in UIMenu(children: self.elements(self.items)) }
+        }
+        restartIdleDismiss()
+    }
+    private func restartIdleDismiss() {
+        idleTask?.cancel()
+        idleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self, self.menuActive else { return }
+            self.contextMenuInteraction?.dismissMenu()
+        }
     }
     override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
         willDisplayMenuFor configuration: UIContextMenuConfiguration,
         animator: (any UIContextMenuInteractionAnimating)?) {
         menuActive = true
+        onOpenChange?(true)
         if token == nil { token = menuInteractions?.beginInteraction() }
         AppHaptics.shared.play(.menuOpen)
+        if items.contains(where: { $0.keepsPresented }) { restartIdleDismiss() }
         super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
     }
     override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
         willEndFor configuration: UIContextMenuConfiguration,
         animator: (any UIContextMenuInteractionAnimating)?) {
+        // Le bouton source revient dès le début de la fermeture (et non après son animation) : sinon il reste
+        // invisible pendant que le menu se replie, puis réapparaît d'un coup.
+        onOpenChange?(false)
         super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
         if let animator { animator.addCompletion { [weak self] in self?.finishInteraction() } }
         else { finishInteraction() }
     }
     func finishInteraction() {
         menuActive = false
+        onOpenChange?(false)
+        idleTask?.cancel(); idleTask = nil
         if let token { menuInteractions?.endInteraction(token); self.token = nil }
         refreshIfClosed()
     }

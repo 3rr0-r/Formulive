@@ -5,7 +5,8 @@ import CryptoKit
 // never bundled maps, imported archives, or guessed circuit-name aliases.
 actor PrototypeMapServer {
     static let shared = PrototypeMapServer()
-    nonisolated struct FileInfo: Codable { let size: Int; let sha256: String }
+    /// `parts` et `part_sha256` : fichiers découpés en tranches de 6 MiB (`?part=1…N`), car l'enveloppe plafonne une réponse à 10 Mo.
+    nonisolated struct FileInfo: Codable { let size: Int; let sha256: String; let parts: Int?; let part_sha256: [String]? }
     nonisolated struct Entry: Codable {
         let id: String
         let year: Int
@@ -85,7 +86,14 @@ actor PrototypeMapServer {
         guard let url = URL(string: base + "/v1/" + endpoint) else { throw URLError(.badURL) }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.timeoutInterval = 120
-        let (data, response) = try await CircuitTransfer.data(for: request, network: URLSession.shared)
+        let (data, response): (Data, URLResponse)
+        do { (data, response) = try await CircuitTransfer.data(for: request, network: URLSession.shared) }
+        catch {
+            #if DEBUG
+            print("Prototype server maps: \(url.absoluteString) signer=\(ServerEnvironment.current.signer != nil) host=\(ServerEnvironment.current.host) layout=\(ServerEnvironment.current.layout) → \(error)")
+            #endif
+            throw error
+        }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw CircuitLocationError.message("Serveur 3D indisponible ou synchronisation incomplète. Vérifier /v1/maps sur le port 8004.")
         }
@@ -135,7 +143,12 @@ actor PrototypeMapServer {
         let job: Task<Data, Error>
         if let pending = downloads[key] { job = pending }
         else {
-            job = Task { try await self.fetch("maps/\(entry.id)/\(name)",server: server) }
+            job = Task {
+                if name == "map.svg" || name == "scene.json", let gz = entry.files?[name + ".gz"] {
+                    return try await self.downloadGzipped(name + ".gz", info: gz, entry: entry, server: server)
+                }
+                return try await self.fetch("maps/\(entry.id)/\(name)",server: server)
+            }
             downloads[key] = job
         }
         defer { downloads[key] = nil }
@@ -152,6 +165,44 @@ actor PrototypeMapServer {
             await MainActor.run { CircuitPerformanceDiagnostics.shared.log(message) }
         }
         return bytes
+    }
+    /// Fichier `.gz` en tranches : chaque tranche et le total sont vérifiés (SHA-256), puis le contenu est décompressé.
+    func downloadGzipped(_ name: String, info: FileInfo, entry: Entry, server: String) async throws -> Data {
+        guard let parts = info.parts, parts > 0, let hashes = info.part_sha256, hashes.count == parts else {
+            throw CircuitLocationError.message("Catalogue sans tranches pour \(name).")
+        }
+        func hex(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+        var packed = Data(capacity: info.size)
+        for part in 1...parts {
+            var piece: Data?
+            // Réseau instable (coupures en cours de tranche) : six essais, attente croissante jusqu'à 8 s.
+            for attempt in 0..<6 where piece == nil {
+                try Task.checkCancellation()
+                if let data = try? await fetch("maps/\(entry.id)/\(name)?part=\(part)", server: server), hex(data) == hashes[part - 1] { piece = data }
+                else if attempt < 5 { try await Task.sleep(for: .seconds(min(8, 1 << attempt))) }
+            }
+            guard let piece else { throw CircuitLocationError.message("Tranche \(part)/\(parts) de \(name) refusée par le serveur ou corrompue.") }
+            packed.append(piece)
+        }
+        guard packed.count == info.size, hex(packed) == info.sha256 else {
+            throw CircuitLocationError.message("\(name) corrompu : taille ou empreinte SHA-256 incorrecte.")
+        }
+        return try Self.gunzip(packed)
+    }
+    /// gzip (RFC 1952) : en-tête et pied retirés, le reste est du DEFLATE brut.
+    nonisolated static func gunzip(_ data: Data) throws -> Data {
+        let b = [UInt8](data)
+        guard b.count > 18, b[0] == 0x1f, b[1] == 0x8b, b[2] == 8 else { throw URLError(.cannotDecodeContentData) }
+        var offset = 10
+        let flags = b[3]
+        if flags & 4 != 0 { guard offset + 2 <= b.count else { throw URLError(.cannotDecodeContentData) }; offset += 2 + Int(b[offset]) + Int(b[offset + 1]) << 8 }
+        for flag: UInt8 in [8, 16] where flags & flag != 0 {
+            while offset < b.count, b[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if flags & 2 != 0 { offset += 2 }
+        guard offset < b.count - 8 else { throw URLError(.cannotDecodeContentData) }
+        return try (Data(b[offset..<(b.count - 8)]) as NSData).decompressed(using: .zlib) as Data
     }
     func synchronize() async -> Bool {
         if let synchronization { return await synchronization.value }
@@ -210,7 +261,12 @@ actor PrototypeMapServer {
             }
             catalogue = value; catalogueBase = base
             return changed
-        } catch { print("Prototype server maps: \(error.localizedDescription)"); return false }
+        } catch {
+            #if DEBUG
+            print("Prototype server maps: \(error.localizedDescription)")
+            #endif
+            return false
+        }
     }
     private func mapEntry(for circuit: FIACircuit) async throws -> Entry {
         guard circuit.metadata.year == 2026 else { throw CircuitLocationError.message("La 3D est disponible uniquement pour 2026.") }
@@ -243,14 +299,16 @@ actor PrototypeMapServer {
                 flatMap = local
                 flatIdentity = (base,circuit.menuID,circuit.track.spline.controlX,circuit.track.spline.controlY)
             }
+            refreshBackgroundOnce(circuit, base: base)
             return local
         }
-        let changed = await CircuitFIASync.shared.synchronize(year: circuit.metadata.year,base: base)
-        if changed { await CircuitMapLoader.shared.invalidate() }
+        let entry = await CircuitFIASync.shared.synchronizeMap(year: circuit.metadata.year, circuit: circuit.metadata.circuit,
+                                                               event: circuit.metadata.event, base: base)
+        if entry { await CircuitMapLoader.shared.invalidate() }
         guard let map = try await CircuitMapLoader.shared.load(root: CircuitFIAFiles.root,
             year: circuit.metadata.year,circuit: circuit.metadata.circuit,event: circuit.metadata.event,
             allowReview: CIRCUIT_MAP_ALLOW_NEEDS_REVIEW,trackReference: reference) else {
-            throw CircuitLocationError.message("Fond 2D d’origine absent : vérifier CircuitMaps_2026.f1maps dans les ressources FIA du serveur de cartes (8004).")
+            throw CircuitLocationError.message("Fond 2D d’origine absent : vérifier l'entrée de ce circuit dans /v1/fia/maps.")
         }
         try Task.checkCancellation()
         try AppDownloadCommit.shared.write(token: commitToken) {
@@ -258,6 +316,18 @@ actor PrototypeMapServer {
             flatIdentity = (AppServerConfig.dataServerBaseURL,circuit.menuID,circuit.track.spline.controlX,circuit.track.spline.controlY)
         }
         return map
+    }
+    private var refreshedBackgrounds = Set<String>()
+    /// Une fois par lancement et par circuit : si le serveur publie un fond plus récent, il remplace l'ancien puis l'écran le recharge.
+    private func refreshBackgroundOnce(_ circuit: FIACircuit, base: String) {
+        guard refreshedBackgrounds.insert(base + "|" + circuit.menuID).inserted else { return }
+        let metadata = circuit.metadata
+        Task {
+            guard await CircuitFIASync.shared.synchronizeMap(year: metadata.year, circuit: metadata.circuit, event: metadata.event, base: base) else { return }
+            await CircuitMapLoader.shared.invalidate()
+            await self.invalidateFlatBackground()
+            await MainActor.run { NotificationCenter.default.post(name: .appFIAResourcesUpdated, object: nil) }
+        }
     }
     func solarLocation(for circuit: FIACircuit) async throws -> M3DSolarLocation {
         let entry = try await mapEntry(for: circuit)
@@ -285,12 +355,22 @@ actor PrototypeMapServer {
         if let cached = decodedEnvironment, cached.id == identity { return cached.value }
         let bytes = try await asset("scene.json", entry: entry)
         let preparedAt=Date()
-        let decoded = try await Task.detached(priority: .userInitiated) { try M3DEnvironment.loadPrepared(bytes) }.value
+        var decoded = try await Task.detached(priority: .userInitiated) { try M3DEnvironment.loadPrepared(bytes) }.value
         let message="ENV_PREPARE revision=ground-strokes-v1 seconds=\(String(format: "%.2f",Date().timeIntervalSince(preparedAt))) batches=\(decoded.preparedBuildings?.count ?? 0) grid=\(decoded.terrain.columns)x\(decoded.terrain.rows)"
         await MainActor.run { CircuitPerformanceDiagnostics.shared.log(message) }
         guard decoded.mapping.sourceControlX == circuit.track.spline.controlX,
               decoded.mapping.sourceControlY == circuit.track.spline.controlY else {
             throw CircuitLocationError.message("Carte 3D et spline FIA de versions différentes. Reconnecter le prototype.")
+        }
+        // Monuments : sans le manifeste géographique, la carte reste celle du serveur.
+        if let manifest = try? await asset("source_manifest.json", entry: entry),
+           let reference = try? JSONDecoder().decode(M3DGeographicManifest.self, from: manifest) {
+            decoded = await M3DLandmarks.adding(to: decoded, originLonLat: reference.originLonLat,
+                trackSource: BSplineEvaluator.sample(spline: circuit.track.spline, samples: 1500),
+                pitSource: (circuit.pitLane?.points ?? []).filter { $0.count >= 2 }.map { CGPoint(x: $0[0], y: $0[1]) },
+                circuit: circuit.metadata.circuit)
+            decoded.circuitName = circuit.metadata.circuit
+            decoded.originLonLat = reference.originLonLat
         }
         try Task.checkCancellation()
         guard base == AppServerConfig.dataServerBaseURL, generation == cacheGeneration else { throw CancellationError() }

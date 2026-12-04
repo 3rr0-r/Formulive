@@ -158,6 +158,8 @@ struct ZoomableCircuitCanvas: View, Animatable {
     let followCameraStartPoint: CGPoint?
     let followCameraTransitionStart: Date?
     let hitMap: CircuitSceneHitMap
+    /// Change à chaque déplacement de pastille : force le redessin du dessin statique mis en cache.
+    var markerRevision: Int = 0
     var focusProgress: Double
     var focusX: Double
     var focusY: Double
@@ -223,7 +225,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: CircuitFramePolicy.animationInterval,
-            paused: !isRendering || scenePhase != .active || (replay?.playing != true && carAnimationDeadline == .distantPast))) { timeline in
+            paused: !isRendering || scenePhase == .background || (replay?.playing != true && carAnimationDeadline == .distantPast))) { timeline in
             GeometryReader { geometry in
                 if isRendering {
                     scene(at: timeline.date, canvasSize: geometry.size)
@@ -562,6 +564,43 @@ struct ZoomableCircuitCanvas: View, Animatable {
                 )
             }
 
+            /// Position finale d'une pastille : place automatique + déplacement manuel de l'utilisateur.
+            func moved(_ key: String, _ base: CGPoint, around anchor: CGPoint) -> CGPoint {
+                let o = hitMap.offset(key)
+                var p = CGPoint(x: base.x + o.width, y: base.y + o.height)
+                // Zone autorisée : un disque autour du point de la piste visé, pas autour de la position d'origine.
+                let d = hypot(p.x - anchor.x, p.y - anchor.y), limit: CGFloat = 56
+                if d > limit {
+                    p = CGPoint(x: anchor.x + (p.x - anchor.x) * limit / d, y: anchor.y + (p.y - anchor.y) * limit / d)
+                    hitMap.setOffset(key, CGSize(width: p.x - base.x, height: p.y - base.y), maxRadius: .infinity)
+                }
+                return p
+            }
+            /// Point du contour de la pastille (capsule/cercle) le plus proche de l'ancre : la ligne s'y arrête.
+            func edgePoint(_ anchor: CGPoint, _ center: CGPoint, _ size: CGSize) -> CGPoint {
+                let half = max(0, (size.width - size.height) / 2), r = size.height / 2
+                let sx = min(center.x + half, max(center.x - half, anchor.x))
+                let dx = anchor.x - sx, dy = anchor.y - center.y
+                let d = max(hypot(dx, dy), 0.0001)
+                return CGPoint(x: sx + dx / d * r, y: center.y + dy / d * r)
+            }
+            /// Pastille saisie : léger zoom autour de son centre.
+            func lifted(_ key: String, _ center: CGPoint, _ source: GraphicsContext) -> GraphicsContext {
+                guard hitMap.grabbed == key else { return source }
+                var c = source
+                c.translateBy(x: center.x, y: center.y); c.scaleBy(x: 1.18, y: 1.18); c.translateBy(x: -center.x, y: -center.y)
+                return c
+            }
+            /// Fond « verre » : teinte sombre translucide, reflet dégradé et liseré clair.
+            func glassFill(_ path: Path, _ rect: CGRect, accent: Color?, in ctx: GraphicsContext) {
+                var c = ctx
+                c.fill(path, with: .color(Color.black.opacity(0.38)))
+                c.fill(path, with: .linearGradient(Gradient(colors: [Color.white.opacity(0.34), Color.white.opacity(0.06)]),
+                    startPoint: CGPoint(x: rect.minX, y: rect.minY), endPoint: CGPoint(x: rect.maxX, y: rect.maxY)))
+                c.stroke(path, with: .color(Color.white.opacity(0.5)), style: StrokeStyle(lineWidth: 0.8))
+                if let accent { c.stroke(path.strokedPath(StrokeStyle(lineWidth: 0.1)), with: .color(accent.opacity(0.9)), style: StrokeStyle(lineWidth: 1.2)) }
+            }
+
             func badgeSize(for text: String) -> CGSize {
                 CGSize(
                     width: max(32, CGFloat(text.count) * 6.6 + 12),
@@ -598,12 +637,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                 var localContext = sourceContext
                 localContext.opacity = Double(smoothStep(reveal))
 
-                localContext.fill(path, with: .color(Color.black.opacity(0.86)))
-                localContext.stroke(
-                    path,
-                    with: .color(accent),
-                    style: StrokeStyle(lineWidth: 1.5)
-                )
+                glassFill(path, rect, accent: accent, in: localContext)
 
                 localContext.draw(
                     Text(verbatim: CircuitL10n.text(text))
@@ -662,12 +696,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                 var localContext = sourceContext
                 localContext.opacity = Double(smoothStep(reveal))
 
-                localContext.fill(path, with: .color(Color.black.opacity(0.88)))
-                localContext.stroke(
-                    path,
-                    with: .color(accent),
-                    style: StrokeStyle(lineWidth: 1.5)
-                )
+                glassFill(path, rect, accent: accent, in: localContext)
 
                 localContext.draw(
                     Text(Image(systemName: systemName))
@@ -701,17 +730,12 @@ struct ZoomableCircuitCanvas: View, Animatable {
                 localContext.opacity = Double(smoothStep(reveal))
 
                 let path = Path(ellipseIn: rect)
-                localContext.fill(path, with: .color(.white))
-                localContext.stroke(
-                    path,
-                    with: .color(Color.black.opacity(0.42)),
-                    style: StrokeStyle(lineWidth: 1)
-                )
+                glassFill(path, rect, accent: nil, in: localContext)
 
                 localContext.draw(
                     Text(verbatim: CircuitL10n.text(text))
                         .font(.system(size: 10 * scale, weight: .bold, design: .rounded))
-                        .foregroundStyle(.black),
+                        .foregroundStyle(.white),
                     at: center,
                     anchor: .center
                 )
@@ -734,7 +758,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                     straightModeProgress, controlLineProgress, cornerProgress, speedTrapProgress, overtakeProgress,
                     focusProgress, focusScale, focusAmount > 0 ? Double(focusScreen.x) : 0,
                     focusAmount > 0 ? Double(focusScreen.y) : 0,
-                    Double(garageDisplayOffset.width), Double(garageDisplayOffset.height)],
+                    Double(garageDisplayOffset.width), Double(garageDisplayOffset.height), Double(markerRevision)],
                 colours: teamColoursHex)
             return AnyView(ZStack(alignment: .topLeading) {
                 CircuitHalftoneBackground(isVisible: wallpaperIsVisible,
@@ -751,7 +775,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                     CircuitSessionWindLayer(store: sessionWeatherStore,
                         cursor: Date(timeIntervalSince1970: replay.timestamp(at: date)),
                         camera: wallpaperCamera, referenceSize: canvasSize,
-                        active: wallpaperIsVisible && scenePhase == .active)
+                        active: wallpaperIsVisible && scenePhase != .background)
                 }
                 CircuitStaticDrawing(key: drawingKey) { context, _ in
                     context.translateBy(x: sceneRect.minX, y: sceneRect.minY)
@@ -761,9 +785,9 @@ struct ZoomableCircuitCanvas: View, Animatable {
                     var labelPlacer = OverlayLabelPlacer(screenBounds: screenRect)
             func recordMarker(_ source: CGPoint, _ label: String, _ center: CGPoint, _ reveal: CGFloat) {
                 guard reveal > 0.2 else { return }
-                for point in [transform(source), center] {
+                for (index, point) in [transform(source), center].enumerated() {
                     markerHits.append(CircuitMarkerHit(rect: CGRect(x: point.x - 22, y: point.y - 22, width: 44, height: 44),
-                        source: source, label: label))
+                        source: source, label: label, isLabel: index == 1))
                 }
             }
 
@@ -853,24 +877,6 @@ struct ZoomableCircuitCanvas: View, Animatable {
                                 lineJoin: .round
                             )
                         )
-
-                        let screenMid = transform(sector.labelPoint)
-                        guard screenRect.insetBy(dx: -24, dy: -24).contains(screenMid) else { continue }
-                        let labelCenter = labelPlacer.place(
-                            anchor: screenMid,
-                            primaryDirection: sector.labelNormal,
-                            labelSize: CGSize(width: 26, height: 20),
-                            preferredDistance: 27
-                        )
-
-                        recordMarker(sector.labelPoint, sector.name, labelCenter, labelReveal)
-                        drawPlainSectorLabel(
-                            sector.name,
-                            center: labelCenter,
-                            color: color,
-                            reveal: labelReveal,
-                            on: context
-                        )
                     }
                 }
 
@@ -953,12 +959,12 @@ struct ZoomableCircuitCanvas: View, Animatable {
                         style: StrokeStyle(lineWidth: 2, lineCap: .round)
                     )
 
-                    let labelCenter = labelPlacer.place(
+                    let labelCenter = moved("Control Line", labelPlacer.place(
                         anchor: anchor,
                         primaryDirection: controlLineGeometry.outwardNormal,
                         labelSize: CGSize(width: 28, height: 24),
                         preferredDistance: 31
-                    )
+                    ), around: anchor)
 
                     recordMarker(controlLineGeometry.source, "Control Line", labelCenter, reveal)
                     drawIconBadge(
@@ -966,7 +972,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                         center: labelCenter,
                         accent: .white,
                         reveal: reveal,
-                        on: context
+                        on: lifted("Control Line", labelCenter, context)
                     )
                 }
 
@@ -982,12 +988,12 @@ struct ZoomableCircuitCanvas: View, Animatable {
                     let outward = speedTrapGeometry.outwardNormal
                     let finalSize = badgeSize(for: "T")
 
-                    let center = labelPlacer.place(
+                    let center = moved("Speed Trap", labelPlacer.place(
                         anchor: anchor,
                         primaryDirection: outward,
                         labelSize: finalSize,
                         preferredDistance: 30
-                    )
+                    ), around: anchor)
 
                     var connectorContext = context
                     connectorContext.opacity = Double(reveal)
@@ -996,10 +1002,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                     var connector = Path()
                     connector.move(to: anchor)
                     connector.addLine(
-                        to: CGPoint(
-                            x: center.x - n.dx * 11,
-                            y: center.y - n.dy * 11
-                        )
+                        to: edgePoint(anchor, center, finalSize)
                     )
 
                     connectorContext.stroke(
@@ -1019,7 +1022,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                         center: center,
                         accent: .orange,
                         reveal: reveal,
-                        on: context
+                        on: lifted("Speed Trap", center, context)
                     )
                 }
 
@@ -1039,12 +1042,12 @@ struct ZoomableCircuitCanvas: View, Animatable {
                         guard screenRect.insetBy(dx: -24, dy: -24).contains(anchor) else { continue }
                         let finalSize = badgeSize(for: item.label)
 
-                        let center = labelPlacer.place(
+                        let center = moved(item.label, labelPlacer.place(
                             anchor: anchor,
                             primaryDirection: item.outwardNormal,
                             labelSize: finalSize,
                             preferredDistance: 33
-                        )
+                        ), around: anchor)
 
                         if reveal > 0.001 {
                             var connectorContext = context
@@ -1054,10 +1057,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                             var connector = Path()
                             connector.move(to: anchor)
                             connector.addLine(
-                                to: CGPoint(
-                                    x: center.x - n.dx * 11,
-                                    y: center.y - n.dy * 11
-                                )
+                                to: edgePoint(anchor, center, finalSize)
                             )
 
                             connectorContext.stroke(
@@ -1078,7 +1078,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                             center: center,
                             accent: .purple,
                             reveal: reveal,
-                            on: context
+                            on: lifted(item.label, center, context)
                         )
                     }
                 }
@@ -1098,12 +1098,12 @@ struct ZoomableCircuitCanvas: View, Animatable {
 
                         let anchor = transform(corner.source)
                         guard screenRect.insetBy(dx: -24, dy: -24).contains(anchor) else { continue }
-                        let center = labelPlacer.place(
+                        let center = moved("Corner " + corner.label, labelPlacer.place(
                             anchor: anchor,
                             primaryDirection: corner.outwardNormal,
                             labelSize: CGSize(width: 22, height: 22),
                             preferredDistance: 20
-                        )
+                        ), around: anchor)
 
                         if reveal > 0.001 {
                             var connectorContext = context
@@ -1113,10 +1113,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                             var connector = Path()
                             connector.move(to: anchor)
                             connector.addLine(
-                                to: CGPoint(
-                                    x: center.x - n.dx * 10,
-                                    y: center.y - n.dy * 10
-                                )
+                                to: edgePoint(anchor, center, CGSize(width: 22, height: 22))
                             )
 
                             connectorContext.stroke(
@@ -1131,7 +1128,7 @@ struct ZoomableCircuitCanvas: View, Animatable {
                             corner.label,
                             center: center,
                             reveal: reveal,
-                            on: context
+                            on: lifted("Corner " + corner.label, center, context)
                         )
                     }
                 }
@@ -1469,6 +1466,8 @@ struct ZoomableCircuitCanvas: View, Animatable {
             if let building { snapshot.garages = polygonPath(building.geometry.polygon, garageGeometry: true) }
             snapshot.trackWidth = trackLineWidth
             snapshot.pitWidth = pitLaneLineWidth
+            // Caméra 2D exacte : la 3D en reprend le point de vue et ne fait que s'incliner.
+            hitMap.updateCamera(sceneAffine, widths: CircuitStrokeWidths(track: trackLineWidth, pit: pitLaneLineWidth))
             hitMap.update(snapshot)
                 }
                 .equatable()
@@ -1526,4 +1525,4 @@ struct ZoomableCircuitCanvas: View, Animatable {
 
 
 // ============================================================
-// MARK: - OpenF1 locations and FIA calibration
+// MARK: - LiveTiming locations and FIA calibration

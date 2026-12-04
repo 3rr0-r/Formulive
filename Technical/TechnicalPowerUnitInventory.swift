@@ -125,17 +125,17 @@ nonisolated enum TechnicalPUInventoryData {
     }
     static func parse(data: Data) throws -> Snapshot {
         let document = try TechnicalPUServerDocument.decode(data)
-        let limits = Dictionary(uniqueKeysWithValues: document.limits.compactMap { code, value in
+        let limits = Dictionary(lastWins: document.limits.compactMap { code, value in
             TechnicalPUInventoryCategory.from(code).map { ($0, value) }
         })
         let drivers = document.drivers.map { driver in
-            let counts = Dictionary(uniqueKeysWithValues: driver.counts.compactMap { code, value in
+            let counts = Dictionary(lastWins: driver.counts.compactMap { code, value in
                 TechnicalPUInventoryCategory.from(code).map { ($0, value) }
             })
             var dates: [TechnicalPUInventoryCategory: [Int: Date]] = [:]
             for (code, element) in driver.elements {
                 guard let category = TechnicalPUInventoryCategory.from(code) else { continue }
-                dates[category] = Dictionary(uniqueKeysWithValues: element.units.compactMap { unit in
+                dates[category] = Dictionary(lastWins: element.units.compactMap { unit in
                     guard let text = unit.firstUseDate, let date = TechnicalPUServerDocument.calendarDate(text) else { return nil }
                     return (unit.number, date)
                 })
@@ -228,7 +228,7 @@ nonisolated enum TechnicalPUInventoryData {
         } catch {
             guard !Task.isCancelled, calendarToken == token else { return }
             calendarError = error.localizedDescription
-            print("Technical PU calendar: \(error.localizedDescription)")
+            appLog("Technical PU calendar: \(error.localizedDescription)")
         }
     }
     private func applyEvents(_ values: [TechnicalPUTimelineEvent], year: Int, preferred: String?) {
@@ -271,7 +271,7 @@ nonisolated enum TechnicalPUInventoryData {
                     try applyServerData(cached)
                     loadedKey = key; loadedEventID = eventID; lastSuccess = nil
                     UserDefaults.standard.set(eventID, forKey: "technicalPUEvent.\(year)")
-                } catch { print("Technical PU cached data: \(error.localizedDescription)") }
+                } catch { appLog("Technical PU cached data: \(error.localizedDescription)") }
             }
         }
         do {
@@ -286,7 +286,7 @@ nonisolated enum TechnicalPUInventoryData {
             guard loadingToken == token, !Task.isCancelled, selectedEventID == eventID else { return }
             self.error = drivers.isEmpty ? error.localizedDescription
                 : TechnicalL10n.string("Keeping the last valid PU data. ") + error.localizedDescription
-            print("Technical PU: \(self.error ?? "")")
+            appLog("Technical PU: \(self.error ?? "")")
             if let loadedEventID, selectedEventID == eventID, loadedEventID != eventID {
                 // A failed switch must not label old counters as the requested GP.
                 drivers = []; teamDrivers = []; driverID = ""
@@ -343,14 +343,14 @@ nonisolated enum TechnicalPUInventoryData {
         if !isVisible || visualValues.isEmpty {
             inventoryMorph = nil; isMorphing = false
             renderSlots = targets
-            visualValues = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, TechnicalPUInventoryVisual.target($0)) })
+            visualValues = Dictionary(lastWins: targets.map { ($0.id, TechnicalPUInventoryVisual.target($0)) })
             renderRects = slotRects
             renderRequested?()
             return
         }
         // Freeze the currently displayed values, including an unfinished morph.
         var starts = visualValues
-        var ends = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, TechnicalPUInventoryVisual.target($0)) })
+        var ends = Dictionary(lastWins: targets.map { ($0.id, TechnicalPUInventoryVisual.target($0)) })
         for slot in targets where starts[slot.id] == nil {
             var incoming = TechnicalPUInventoryVisual.target(slot)
             incoming.opacity = 0; incoming.unitScale = 0
@@ -399,7 +399,7 @@ nonisolated enum TechnicalPUInventoryData {
                 self.applyInventoryMorph(current, amount: eased)
                 if t >= 1 {
                     self.renderSlots = current.targetSlots
-                    self.visualValues = Dictionary(uniqueKeysWithValues: current.targetSlots.map { ($0.id, TechnicalPUInventoryVisual.target($0)) })
+                    self.visualValues = Dictionary(lastWins: current.targetSlots.map { ($0.id, TechnicalPUInventoryVisual.target($0)) })
                     self.renderRects = current.endRects
                     self.inventoryMorph = nil; self.isMorphing = false
                     self.renderRequested?()

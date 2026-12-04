@@ -19,7 +19,7 @@ nonisolated enum TechnicalTimelineSettings {
     @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         ThinkingOrb(state: .working, size: .px20, theme: .dark,
-                    paused: scenePhase != .active, displaySize: 16)
+                    paused: scenePhase == .background, displaySize: 16)
             .frame(width: 16, height: 16)
             .allowsHitTesting(false)
             .accessibilityLabel(TechnicalL10n.string("Loading GP data"))
@@ -302,7 +302,7 @@ nonisolated private struct TechnicalTimelineTouchTarget: Shape {
     }
 
     private func scheduleCollapse() {
-        guard collapseTask == nil, !isCondensed, scenePhase == .active else { return }
+        guard collapseTask == nil, !isCondensed, scenePhase != .background else { return }
         collapseTask = Task { @MainActor in
             do { try await Task.sleep(for: .seconds(TechnicalTimelineSettings.idleDelay)) }
             catch { return }

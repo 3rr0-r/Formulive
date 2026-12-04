@@ -9,7 +9,6 @@ import Darwin
 /// images réellement présentées par le GPU. Voir aussi les updates du circuit.
 @MainActor
 struct CircuitPerformanceOverlay: View {
-    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var monitor = CircuitPerformanceMonitor()
 
     var body: some View {
@@ -17,7 +16,9 @@ struct CircuitPerformanceOverlay: View {
             Text(verbatim: monitor.localizedCpuText).foregroundStyle(.white)
             Text(verbatim: monitor.localizedMemoryText).foregroundStyle(.cyan)
             Text(verbatim: monitor.localizedFrameText).foregroundStyle(monitor.isSlow ? .orange : .green)
-            Text(verbatim: monitor.localizedCircuitText).foregroundStyle(.white.opacity(0.85))
+            if monitor.hasCircuit {
+                Text(verbatim: monitor.localizedCircuitText).foregroundStyle(.white.opacity(0.85))
+            }
         }
         .font(.system(size: 10, weight: .medium, design: .monospaced))
         .monospacedDigit()
@@ -25,11 +26,12 @@ struct CircuitPerformanceOverlay: View {
         .transaction { $0.animation = nil }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .onAppear { if scenePhase == .active { monitor.start() } }
+        .background { CircuitSceneDisplayReader { monitor.attach(screen: $0, idiom: $1) } }
+        // scenePhase n'est pas fiable dans la fenêtre debug globale : état UIKit à la place.
+        .onAppear { if UIApplication.shared.applicationState == .active { monitor.start() } }
         .onDisappear { monitor.stop() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { monitor.start() } else { monitor.stop() }
-        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in monitor.start() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in monitor.stop() }
     }
 }
 
@@ -64,7 +66,18 @@ private final class CircuitPerformanceMonitor: NSObject, ObservableObject {
     private var displayMemory: (megabytes: Double, percent: Double)?
     private var displayFrames: (fps: Double, low: Double, maximumMS: Double, circuit: Double)?
     private var hasMeasurement = false
+    /// Screen and idiom of the scene hosting the overlay, read from its own window.
+    private var screen: UIScreen?
+    private var idiom: UIUserInterfaceIdiom = .unspecified
+    private var targetHz: Double { screen.map(CircuitFramePolicy.target(for:)) ?? CircuitFramePolicy.requestedRate }
 
+    func attach(screen: UIScreen, idiom: UIUserInterfaceIdiom) {
+        self.screen = screen
+        self.idiom = idiom
+        if link != nil { logConfiguration() }
+    }
+
+    var hasCircuit: Bool { (displayFrames?.circuit ?? 0) > 0 }
     var localizedCpuText: String {
         guard hasMeasurement else { return CircuitL10n.text("App CPU: — (100% = 1 core)") }
         guard let displayCPU else { return CircuitL10n.text("App CPU: unavailable") }
@@ -82,7 +95,7 @@ private final class CircuitPerformanceMonitor: NSObject, ObservableObject {
     }
     var localizedCircuitText: String {
         guard let displayFrames else { return CircuitL10n.text("Circuit: — updates/s") }
-        return CircuitL10n.format("Circuit: %.0f/s · target %.0f Hz", displayFrames.circuit, CircuitFramePolicy.target)
+        return CircuitL10n.format("Circuit: %.0f/s · target %.0f Hz", displayFrames.circuit, targetHz)
     }
 
     private var link: CADisplayLink?
@@ -129,15 +142,20 @@ private final class CircuitPerformanceMonitor: NSObject, ObservableObject {
         previousCPUWall = CACurrentMediaTime()
         _ = CircuitRenderCounter.drain()
         let link = CADisplayLink(target: WeakTarget(self), selector: #selector(WeakTarget.tick(_:)))
-        let target = Float(CircuitFramePolicy.target)
+        let target = Float(targetHz)
         link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, target), maximum: target, preferred: target)
         link.add(to: .main, forMode: .common)
         self.link = link
+        if screen != nil { logConfiguration() }
+    }
+
+    private func logConfiguration() {
+        guard let screen else { return }
         let promotion = (Bundle.main.object(forInfoDictionaryKey: "CADisableMinimumFrameDurationOnPhone") as? NSNumber)?.boolValue == true
         let device = ProcessInfo.processInfo
-        let header = "START revision=formulive-v15-visible-renderers-map-cache target=\(Int(target))Hz screenMax=\(UIScreen.main.maximumFramesPerSecond)Hz ProMotionKey=\(promotion) lowPower=\(device.isLowPowerModeEnabled) thermal=\(thermalDescription) cores=\(device.activeProcessorCount)"
+        let header = "START revision=formulive-v15-visible-renderers-map-cache target=\(Int(targetHz))Hz screenMax=\(screen.maximumFramesPerSecond)Hz ProMotionKey=\(promotion) lowPower=\(device.isLowPowerModeEnabled) thermal=\(thermalDescription) cores=\(device.activeProcessorCount)"
         CircuitPerformanceDiagnostics.shared.log(header)
-        if !promotion && UIDevice.current.userInterfaceIdiom == .phone && UIScreen.main.maximumFramesPerSecond > 60 {
+        if !promotion && idiom == .phone && screen.maximumFramesPerSecond > 60 {
             CircuitPerformanceDiagnostics.shared.log("CONFIG: ajouter CADisableMinimumFrameDurationOnPhone=true dans Info.plist pour autoriser les frequences superieures a 60Hz sur iPhone")
         }
     }
@@ -201,9 +219,9 @@ private final class CircuitPerformanceMonitor: NSObject, ObservableObject {
         low5FPS = slowestDuration > 0 ? Double(slowest.count) / slowestDuration : 0
         let circuitRate = Double(CircuitRenderCounter.drain()) / elapsed
         displayFrames = (fps, low5FPS, worstFrame * 1000, circuitRate)
-        isSlow = fps < min(60, CircuitFramePolicy.target) * 0.92 || worstFrame > 1 / 60.0 * 1.75
+        isSlow = fps < min(60, targetHz) * 0.92 || worstFrame > 1 / 60.0 * 1.75
         frameText = String(format: "UI ≈ %.0f fps · 5%% low %.0f · max %.0f ms", fps, low5FPS, worstFrame * 1000)
-        circuitText = String(format: "Circuit : %.0f/s · cible %.0f Hz", circuitRate, CircuitFramePolicy.target)
+        circuitText = String(format: "Circuit : %.0f/s · cible %.0f Hz", circuitRate, targetHz)
         reportWindow(start: start, end: time, fps: fps, circuitRate: circuitRate)
         frames = 0
         worstFrame = 0
@@ -229,12 +247,12 @@ private final class CircuitPerformanceMonitor: NSObject, ObservableObject {
         let sorted = intervals.sorted()
         let p95 = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.95))] * 1000
         let metrics = String(format: "UI=%.1ffps low5=%.1ffps circuit=%.1f/s cible=%.0fHz scheduledMin=%.0fHz p95=%.1fms max=%.1fms ",
-            fps, low5FPS, circuitRate, CircuitFramePolicy.target, minimumScheduledHz, p95, worstFrame * 1000)
+            fps, low5FPS, circuitRate, targetHz, minimumScheduledHz, p95, worstFrame * 1000)
             + "\(cpuText) | \(memoryText) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) thermal=\(thermalDescription)"
         // Below the 60Hz floor OR a major hitch, even when the mean is good.
         // Also report a persistent >20% miss against the configured objective.
-        let targetMiss = fps < CircuitFramePolicy.target * 0.8
-            || (circuitRate > 0 && circuitRate < CircuitFramePolicy.target * 0.8)
+        let targetMiss = fps < targetHz * 0.8
+            || (circuitRate > 0 && circuitRate < targetHz * 0.8)
         let slow = window.animating && (isSlow || targetMiss)
         if slow && end - lastDropLog >= 2 {
             let gap = diagnostics.snapshot(from: worstGapStart, to: worstGapEnd)
@@ -271,5 +289,27 @@ private final class CircuitPerformanceMonitor: NSObject, ObservableObject {
             }
         }
         return status == KERN_SUCCESS ? UInt64(info.phys_footprint) : nil
+    }
+}
+
+/// Reports the screen and idiom of the scene whose window hosts this view.
+private struct CircuitSceneDisplayReader: UIViewRepresentable {
+    let onChange: (UIScreen, UIUserInterfaceIdiom) -> Void
+    func makeUIView(context: Context) -> ReaderView { ReaderView() }
+    func updateUIView(_ view: ReaderView, context: Context) { view.onChange = onChange; view.report() }
+
+    final class ReaderView: UIView {
+        var onChange: ((UIScreen, UIUserInterfaceIdiom) -> Void)?
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            registerForTraitChanges([UITraitUserInterfaceIdiom.self]) { (view: ReaderView, _) in view.report() }
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func didMoveToWindow() { super.didMoveToWindow(); report() }
+        func report() {
+            guard let screen = window?.windowScene?.screen else { return }
+            onChange?(screen, traitCollection.userInterfaceIdiom)
+        }
     }
 }

@@ -57,7 +57,7 @@ extension CircuitView {
         }
     }
     func hasGridEntry(_ session: CircuitSessionOption) -> Bool {
-        ["race", "sprint"].contains(session.session_name.lowercased()) && qualifyingForGrid(session) != nil
+        session.isRace && qualifyingForGrid(session) != nil
     }
     func gridIsAvailable(_ session: CircuitSessionOption, at date: Date) -> Bool {
         guard circuitBrowsingYear == 2026, displayedCircuit?.metadata.year == 2026, session.is_cancelled != true,
@@ -99,12 +99,12 @@ extension CircuitView {
             await CircuitLocalHTTP.shared.beginSession(network: scope.network, session: session.id, selection: selection)
             do {
                 let service = CircuitFollowTimingService(network: scope.network)
-                let gridURL = try CircuitLocalURL.make(base: CircuitOpenF1Config.baseURL,endpoint: "starting_grid",
+                let gridURL = try CircuitLocalURL.make(base: CircuitLiveTimingConfig.baseURL,endpoint: "starting_grid",
                     filters: [URLQueryItem(name: "session_key",value: String(session.id))])
                 let rows = try await CircuitLocalHTTP.shared.decoded([CircuitLegacyStartingGridWire].self,
                     url: gridURL,network: scope.network)
                 let drivers = try await service.drivers(session: session.id,
-                    baseURL: CircuitOpenF1Config.baseURL, token: CircuitOpenF1Config.accessToken)
+                    baseURL: CircuitLiveTimingConfig.baseURL)
                 try Task.checkCancellation()
                 guard gridPresentation.session?.id == session.id, gridPresentation.scope?.id == scope.id else {
                     scope.cancel(); await CircuitLocalHTTP.shared.endSession(network: scope.network); return
@@ -158,7 +158,7 @@ extension CircuitView {
         if gridPresentation.session != nil {
             ZStack(alignment: .bottom) {
                 if !gridPresentation.legacy.grid.isEmpty {
-                    F1ModelView(isActive: isCircuitPageVisible && scenePhase == .active,
+                    F1ModelView(isActive: isCircuitPageVisible && scenePhase != .background,
                         embedded: gridPresentation.legacy)
                         .id(gridPresentation.legacy.dataRevision)
                         .padding(.bottom,84)

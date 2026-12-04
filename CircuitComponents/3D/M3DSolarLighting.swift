@@ -157,8 +157,10 @@ nonisolated struct M3DSolarIllumination {
         sunLux = Float(32000 * sqrt(height))
         let twilight = max(0, min(1, (up + 0.104528) / 0.446548))
         let smooth = twilight * twilight * (3 - 2 * twilight)
-        // Exponent is log2 scale, not a brightness percentage.
-        skyExponent = Float(-6 + 5 * smooth)
+        // Exponent is log2 scale, not a brightness percentage. The map colours are very dark:
+        // the sky has to lift whatever faces away from the sun, or it turns black and the
+        // brightness of the view changes as it rotates. Night 3, day 4.5.
+        skyExponent = Float(3 + 1.5 * smooth)
     }
 }
 

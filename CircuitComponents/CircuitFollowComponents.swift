@@ -27,18 +27,21 @@ struct CircuitSceneReplay {
     let playing: Bool
     let followingLive: Bool
     let speed: Double
+    /// Retard d'affichage en direct (horloge de l'appareil − heure de la donnée montrée).
+    let liveDelay: Double
 
     let retirementHistory: [Int: [CircuitDriverRetirementEvent]]
 
     init(session: Int, positions: [Int: Int], teams: [Int: String],
          samples: [Int: [CircuitLocationSample]], colours: [Int: String],
          cursor: Date, anchor: Date, end: Date, playing: Bool, followingLive: Bool, speed: Double,
-         retirementHistory: [Int: [CircuitDriverRetirementEvent]] = [:]) {
+         retirementHistory: [Int: [CircuitDriverRetirementEvent]] = [:], liveDelay: Double = 6) {
         self.session = session; self.positions = positions; self.teams = teams
         self.sourceSamples = samples; self.colours = colours
         self.cursor = cursor; self.anchor = anchor; self.end = end
         self.playing = playing; self.followingLive = followingLive; self.speed = speed
         self.retirementHistory = retirementHistory
+        self.liveDelay = liveDelay
     }
 
     // Both map renderers read samples each frame. Filter only the presentation
@@ -60,7 +63,7 @@ struct CircuitSceneReplay {
 
     func timestamp(at now: Date) -> TimeInterval {
         let target = followingLive && playing
-            ? max(cursor.timeIntervalSince1970, now.timeIntervalSince1970 - 6)
+            ? max(cursor.timeIntervalSince1970, now.timeIntervalSince1970 - liveDelay)
             : cursor.timeIntervalSince1970 + (playing ? max(0, now.timeIntervalSince(anchor)) * speed : 0)
         return min(end.timeIntervalSince1970, target)
     }
@@ -71,6 +74,7 @@ struct CircuitMarkerHit {
     let source: CGPoint
     let label: String
     var path: Path? = nil
+    var isLabel = false
     func contains(_ point: CGPoint) -> Bool {
         guard rect.contains(point) else { return false }
         return path?.strokedPath(StrokeStyle(lineWidth: 14, lineCap: .round, lineJoin: .round)).contains(point) ?? true
@@ -92,6 +96,18 @@ final class CircuitSceneHitMap: @unchecked Sendable {
         var pitWidth: CGFloat = 3
     }
     private let lock = NSLock()
+    private var offsets: [String: CGSize] = [:]
+    private(set) var grabbed: String?
+    private(set) var lastGrabEnd: Double = 0
+    /// Déplacement manuel d'une pastille : reste à moins de `maxRadius` de sa position d'origine.
+    func offset(_ key: String) -> CGSize { lock.lock(); defer { lock.unlock() }; return offsets[key] ?? .zero }
+    func setOffset(_ key: String, _ size: CGSize, maxRadius: CGFloat = 34) {
+        let d = hypot(size.width, size.height), k = d > maxRadius ? maxRadius / d : 1
+        lock.lock(); offsets[key] = CGSize(width: size.width * k, height: size.height * k); lock.unlock()
+    }
+    func setGrabbed(_ key: String?) {
+        lock.lock(); grabbed = key; if key == nil { lastGrabEnd = CACurrentMediaTime() }; lock.unlock()
+    }
     private var value = Snapshot()
     private var sourceCamera: CGAffineTransform?
     private var sourceWidths: CircuitStrokeWidths?

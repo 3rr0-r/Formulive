@@ -39,7 +39,7 @@ actor PrototypeArchiveStore {
     private func ensureLoaded() throws {
         if loaded { return }
         guard FileManager.default.fileExists(atPath: path.path) else {
-            throw failure("Mode archives F1 : importe d’abord Monaco_LiveTiming_Replay.json depuis l’onglet Prototype. Le fichier se prépare avec le script fourni, sans OpenF1.")
+            throw failure("Mode archives F1 : importe d’abord Monaco_LiveTiming_Replay.json depuis l’onglet Prototype. Le fichier se prépare avec le script fourni.")
         }
         try install(Data(contentsOf: path,options: .mappedIfSafe))
     }
@@ -59,18 +59,16 @@ actor PrototypeArchiveStore {
               let year = root["year"] as? Int else {
             throw failure("Fichier non reconnu. Sélectionne le JSON produit par prepare_livetiming_archive.py.")
         }
-        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
-        let fallback = ISO8601DateFormatter()
         var prepared: [String: [Row]] = [:]
         for (endpoint,rows) in rawTables {
             prepared[endpoint] = rows.map { value in
                 let text = value["date"] as? String ?? value["date_start"] as? String
-                let date = text.flatMap { formatter.date(from: $0) ?? fallback.date(from: $0) }
+                let date = text.flatMap { AppISO8601.parse($0) }
                 return Row(value: value,time: date?.timeIntervalSince1970 ?? -.infinity)
             }.sorted { $0.time < $1.time }
         }
         // This identity transform refers to positions already fitted by the
-        // converter into the bundled FIA coordinates, not to raw OpenF1 XY.
+        // converter into the bundled FIA coordinates, not to raw LiveTiming XY.
         let destination = PrototypeArchiveMode.calibrationFile(year: year)
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: calibration).write(to: destination,options: .atomic)
@@ -105,11 +103,9 @@ actor PrototypeArchiveStore {
         let endpoint = url.lastPathComponent == "location_batch" ? "location" : url.lastPathComponent
         let constraints = filters(url)
         let rows = tables[endpoint] ?? []
-        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
-        let fallback = ISO8601DateFormatter()
         var lower = -TimeInterval.infinity, upper = TimeInterval.infinity
         for f in constraints where f.key == "date" || f.key == "date_start" {
-            guard let d = formatter.date(from: f.value) ?? fallback.date(from: f.value) else { continue }
+            guard let d = AppISO8601.parse(f.value) else { continue }
             if f.op.hasPrefix(">") { lower = max(lower,d.timeIntervalSince1970) }
             if f.op.hasPrefix("<") { upper = min(upper,d.timeIntervalSince1970) }
         }

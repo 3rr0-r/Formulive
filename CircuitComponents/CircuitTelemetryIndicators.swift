@@ -98,7 +98,7 @@ struct CircuitOvertakeIndicator: View {
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.55))
                 .lineLimit(1).minimumScaleFactor(0.7)
-            if estimatedAvailable == true, scenePhase == .active, !reduceMotion {
+            if estimatedAvailable == true, scenePhase != .background, !reduceMotion {
                 // The highlight enters and leaves outside the three arrows,
                 // so resetting its position is invisible. The constant final
                 // keyframe is the pause: all arrows keep their normal green.

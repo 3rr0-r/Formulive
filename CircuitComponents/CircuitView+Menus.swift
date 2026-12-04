@@ -323,11 +323,11 @@ extension CircuitView {
             enabled: !isCircuitTransitioning, systemImage: "map",
             accessibilityTitle: CircuitL10n.format("Circuit: %@", selectedCircuitTitle),
             onWillSelect: { id in
-                guard isCircuitPageVisible, scenePhase == .active, !isCircuitTransitioning else { return }
+                guard isCircuitPageVisible, scenePhase != .background, !isCircuitTransitioning else { return }
                 if let id { beginCircuitExitPreview(id) }
                 else { cancelCircuitExitPreview() }
             }, onSelection: { id in
-                guard isCircuitPageVisible, scenePhase == .active,
+                guard isCircuitPageVisible, scenePhase != .background,
                       id != selectedCircuitID, !isCircuitTransitioning,
                       let circuit = availableCircuits.first(where: { circuitIdentifier($0) == id }) else {
                     cancelCircuitExitPreview()
@@ -384,14 +384,16 @@ extension CircuitView {
     var sessionProgressBadge: some View {
         if let session = selectedCircuitSession {
             TimelineView(.animation(minimumInterval: 0.2,
-                paused: scenePhase != .active || !isSessionPlaying || isScrubbingSession)) { timeline in
+                paused: scenePhase == .background || !isSessionPlaying || isScrubbingSession)) { timeline in
                 let caption = sessionProgressCaption(for: session, at: timeline.date)
+                if !caption.isEmpty {
                 Text(verbatim: CircuitL10n.text(caption))
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .monospacedDigit().foregroundStyle(.white)
                     .padding(.horizontal, 12).padding(.vertical, 7)
                     .modifier(CircuitControlGlass(shape: Capsule()))
                     .accessibilityLabel(CircuitL10n.text(caption))
+                }
             }
         }
     }
@@ -400,7 +402,7 @@ extension CircuitView {
         let span = CircuitPerformanceDiagnostics.shared.begin("SessionProgressBadge")
         defer { CircuitPerformanceDiagnostics.shared.end(span) }
         let cursor = visiblePlaybackDate(at: now)
-        let race = ["race", "sprint"].contains(session.session_name.lowercased())
+        let race = session.isRace
         if race {
             let knownCurrent = sessionProgress.last { event in
                 guard event.current_lap != nil, let date = CircuitSessionOption.parseDate(event.date), let cursor else { return false }
@@ -411,7 +413,8 @@ extension CircuitView {
                 guard (event.total_laps ?? 0) > 0, let date = CircuitSessionOption.parseDate(event.date), let cursor else { return false }
                 return date <= cursor
             }?.total_laps ?? sessionProgress.first { ($0.total_laps ?? 0) > 0 }?.total_laps
-            let total = knownTotal ?? (!session.isLive(at: now) && lapCounterHistory.maximum > 0 ? lapCounterHistory.maximum : nil)
+            let total = knownTotal ?? (!isSessionLive(session, at: now) && lapCounterHistory.maximum > 0 ? lapCounterHistory.maximum : nil)
+            if current == 0 { return "" } // avant le départ, pas de compteur
             return CircuitL10n.format("Lap %lld", current) + (total.map { " / \($0)" } ?? "")
         }
         let row = sessionProgress.last { event in
@@ -428,7 +431,7 @@ extension CircuitView {
 
     var circuitSessionSelector: some View {
         TimelineView(.periodic(from: .now, by: 15)) { timeline in
-            let live = selectedCircuitSession?.isLive(at: timeline.date) ?? false
+            let live = selectedCircuitSession.map { isSessionLive($0, at: timeline.date) } ?? false
             AppHapticMenu(items: hapticSessionMenuItems(at: timeline.date),
                 accessibilityTitle: CircuitL10n.text("Session")) {
                 HStack(spacing: 7) {
@@ -476,16 +479,12 @@ extension CircuitView {
                 enabled: false) {})
         } else {
             for session in circuitSessions {
-                if hasGridEntry(session) {
-                    sessions.append(AppHapticMenuItem(id: "grid-\(session.id)",
-                        title: session.session_name.lowercased() == "sprint" ? "Sprint Grid" : "Grid",
-                        symbol: "square.grid.2x2", selected: gridPresentation.session?.id == session.id,
-                        enabled: gridIsAvailable(session, at: now)) { selectCircuitGrid(session) })
-                }
-                let live = session.isLive(at: now)
+                let live = isSessionLive(session, at: now)
                 sessions.append(AppHapticMenuItem(id: "session-\(session.id)",
-                    title: CircuitL10n.text(session.title + (live ? " · LIVE" : "")),
-                    symbol: live ? "dot.radiowaves.left.and.right" : nil,
+                    title: CircuitL10n.text(session.title),
+                    symbol: live ? "circle.fill" : nil,
+                    symbolTint: live ? .systemRed : nil,
+                    symbolLabel: live ? CircuitL10n.text("LIVE") : nil,
                     selected: selectedCircuitSessionKey == session.id,
                     enabled: session.isAvailable(at: now)) {
                         guard session.isAvailable(at: Date()) else { return }
@@ -505,7 +504,7 @@ extension CircuitView {
         _ type: T.Type, endpoint: String, filters: [String: String],
         network: URLSession = .shared
     ) async throws -> T {
-        let url = try CircuitLocalURL.make(base: CircuitOpenF1Config.baseURL, endpoint: endpoint,
+        let url = try CircuitLocalURL.make(base: CircuitLiveTimingConfig.baseURL, endpoint: endpoint,
             filters: filters.sorted(by: { $0.key < $1.key }).map { URLQueryItem(name: $0.key, value: $0.value) })
         let result = try await CircuitLocalHTTP.shared.decoded(type, url: url, network: network)
         try Task.checkCancellation()
@@ -519,7 +518,7 @@ extension CircuitView {
            circuitSessionsLoadedGeneration == circuitSessionsRetryGeneration,
            circuitSessionsError == nil { return }
         var delay: Double = 10
-        while !Task.isCancelled, isCircuitPageVisible, scenePhase == .active,
+        while !Task.isCancelled, isCircuitPageVisible, scenePhase != .background,
               requestID == circuitSessionsRequestID {
             await loadCircuitSessionsPass()
             guard !Task.isCancelled, requestID == circuitSessionsRequestID,
@@ -555,8 +554,15 @@ extension CircuitView {
         }
         circuitSessionsError = nil
         isLoadingCircuitSessions = true
+        #if DEBUG
+        CircuitNetworkDebug.netLog("sessions pass start \(requestedID) changes=\(changesCircuit)")
+        #endif
+        // Même annulée, la passe qui possède encore l'étendue doit rendre la main : sinon le menu reste sur « Loading sessions… » sans requête en cours.
         defer {
-            if circuitSessionsRequestID == requestedID, catalogRequestScope?.id == scope.id, !Task.isCancelled {
+            #if DEBUG
+            CircuitNetworkDebug.netLog("sessions pass end cancelled=\(Task.isCancelled) owner=\(catalogRequestScope?.id == scope.id) count=\(circuitSessions.count) error=\(circuitSessionsError ?? "nil")")
+            #endif
+            if circuitSessionsRequestID == requestedID, catalogRequestScope?.id == scope.id {
                 isLoadingCircuitSessions = false
             }
         }
@@ -566,15 +572,32 @@ extension CircuitView {
                     [CircuitSessionOption].self, endpoint: "sessions",
                     filters: ["year": String(requestedYear)], network: scope.network)
                 let resolution = CircuitPerformanceDiagnostics.shared.begin("SessionCatalogResolve")
-                let identity = CircuitCalibrationLibrary.identity(for: circuit, year: requestedYear)
+                var identity = CircuitCalibrationLibrary.identity(for: circuit, year: requestedYear)
                 let groups = Dictionary(grouping: annual, by: \.meeting_key)
-                let match = CircuitIdentityResolver.uniqueMatch(identity, in: Array(groups.values)) { group in
-                    CircuitIdentityDescriptor(
-                        names: group.flatMap { [$0.location, $0.circuit_short_name].compactMap { $0 } },
-                        circuitKey: group.first?.circuit_key, meetingKey: group.first?.meeting_key,
-                        year: requestedYear)
+                func groupMatch() -> [CircuitSessionOption]? {
+                    CircuitIdentityResolver.uniqueMatch(identity, in: Array(groups.values)) { group in
+                        CircuitIdentityDescriptor(
+                            names: group.flatMap { [$0.location, $0.circuit_short_name].compactMap { $0 } },
+                            circuitKey: group.first?.circuit_key, meetingKey: group.first?.meeting_key,
+                            year: requestedYear)
+                    }
                 }
+                var match = groupMatch()
                 CircuitPerformanceDiagnostics.shared.end(resolution)
+                // Le dessin FIA et l'API nomment parfois le circuit autrement (« Yas Island » en 2025, « Yas Marina » en 2026) :
+                // la saison précédente donne la clé du circuit, qui ne change pas d'une année à l'autre.
+                if match == nil, identity.circuitKey == nil,
+                   let previous = try? await fetchCircuitSessionOptions([CircuitSessionOption].self, endpoint: "sessions",
+                        filters: ["year": String(requestedYear - 1)], network: scope.network),
+                   let old = CircuitIdentityResolver.uniqueMatch(identity,
+                        in: Array(Dictionary(grouping: previous, by: \.meeting_key).values), identity: { group in
+                            CircuitIdentityDescriptor(
+                                names: group.flatMap { [$0.location, $0.circuit_short_name].compactMap { $0 } },
+                                circuitKey: nil, year: requestedYear)
+                        })?.first?.circuit_key {
+                    identity.circuitKey = old
+                    match = groupMatch()
+                }
                 if let match { return match }
                 let meetings = try await fetchCircuitSessionOptions(
                     [CircuitMeetingOption].self, endpoint: "meetings",
@@ -607,7 +630,9 @@ extension CircuitView {
             guard !Task.isCancelled, circuitSessionsRequestID == requestedID,
                   catalogRequestScope?.id == scope.id else { return }
             circuitSessionsError = error.localizedDescription
+            #if DEBUG
             print("⚠️ Circuit sessions: \(error)")
+            #endif
         }
     }
 
@@ -636,10 +661,11 @@ extension CircuitView {
     // MARK: - Filtres
 
     var filterMenu: some View {
-        Button {
-            AppHaptics.shared.play(isFilterPopoverPresented ? .tap : .menuOpen)
-            isFilterPopoverPresented.toggle()
-        } label: {
+        // Même menu natif haptique que les listes année / circuit / session.
+        AppHapticMenu(items: CircuitOverlayFilter.allCases.map { filter in
+            AppHapticMenuItem(id: filter.rawValue, title: CircuitL10n.text(filter.title), symbol: filter.icon,
+                selected: activeFilters.contains(filter), keepsPresented: true) { toggleFilter(filter) }
+        }, accessibilityTitle: CircuitL10n.text("Layers")) {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: "line.3.horizontal.decrease")
                     .font(.system(size: 17, weight: .semibold))
@@ -655,34 +681,22 @@ extension CircuitView {
                         .offset(x: 4, y: -2)
                 }
             }
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(isCircuitTransitioning)
-        .popover(isPresented: $isFilterPopoverPresented,
-                 attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
-            filterPopoverContent.presentationCompactAdaptation(.popover)
-        }
     }
 
     var filterPopoverContent: some View {
-        ScrollView(.vertical) {
-            LazyVStack(spacing: 0) {
-                filterPopoverRow(.controlLine)
-                filterRowDivider
-                filterPopoverRow(.sectors)
-                filterRowDivider
-                filterPopoverRow(.corners)
-                filterRowDivider
-                filterPopoverRow(.speedTrap)
-                filterRowDivider
-                filterPopoverRow(.overtake)
-                filterRowDivider
-                filterPopoverRow(.straightMode)
+        // Toutes les lignes visibles d'emblée (aucun défilement) ; la taille suit le contenu.
+        VStack(spacing: 0) {
+            ForEach(Array(CircuitOverlayFilter.allCases.enumerated()), id: \.element) { index, filter in
+                if index > 0 { filterRowDivider }
+                filterPopoverRow(filter)
             }
         }
-        .appScrollHaptics()
-        .scrollIndicators(.visible)
-        .frame(width: 224, height: 154)
+        .padding(.vertical, 4)
+        .frame(width: 240)
     }
 
     @ViewBuilder
@@ -694,6 +708,7 @@ extension CircuitView {
             HStack(spacing: 11) {
                 Image(systemName: filter.icon)
                     .font(.system(size: 15, weight: .medium)).frame(width: 22)
+                    .foregroundStyle(activeFilters.contains(filter) ? Color.accentColor : Color.secondary)
                 Text(verbatim: CircuitL10n.text(filter.title))
                     .font(.system(size: 15, weight: .regular)).lineLimit(1)
                 Spacer(minLength: 8)

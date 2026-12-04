@@ -79,10 +79,13 @@ extension CircuitView {
         _ meeting: CircuitMeetingOption,
         year: Int
     ) -> FIACircuit? {
-        let query = CircuitIdentityDescriptor(
+        circuitMatching(CircuitIdentityDescriptor(
             names: [meeting.location, meeting.circuit_short_name].compactMap { $0 },
             events: [meeting.meeting_name, meeting.meeting_official_name].compactMap { $0 },
-            circuitKey: meeting.circuit_key, meetingKey: meeting.meeting_key, year: year)
+            circuitKey: meeting.circuit_key, meetingKey: meeting.meeting_key, year: year), year: year)
+    }
+
+    func circuitMatching(_ query: CircuitIdentityDescriptor, year: Int) -> FIACircuit? {
         // Pick the nearest FIA year for each physical name before resolving;
         // duplicate annual records must not create artificial ambiguity.
         let groups = Dictionary(grouping: availableCircuits) {
@@ -137,7 +140,9 @@ extension CircuitView {
                 }
             } catch {
                 guard !Task.isCancelled else { return nil }
-                print("⚠️ Circuit initial OpenF1 (\(year)): \(error)")
+                #if DEBUG
+                print("⚠️ Circuit initial LiveTiming (\(year)): \(error)")
+                #endif
                 // Keep the locally available circuit if the calendar cannot load.
                 return nil
             }
@@ -161,8 +166,9 @@ extension CircuitView {
 
             let initialCircuit: FIACircuit
 
-            // The isolated prototype starts on the bundled, registered Monaco geometry.
-            let automaticCircuit: (circuit: FIACircuit, year: Int)? = nil
+            // Sans sélection mémorisée : GP en cours ou le plus récent.
+            let automaticCircuit: (circuit: FIACircuit, year: Int)? = selectedCircuitID == nil
+                ? CircuitFactsLoader.latestRound(in: collection.circuits).map { ($0, $0.metadata.year) } : nil
             guard !Task.isCancelled else { return }
 
             if let automaticCircuit {
@@ -307,14 +313,17 @@ extension CircuitView {
     // MARK: - USER CIRCUIT TRANSITION
     // ========================================================
 
-    /// Only visual state changes here: the menu action starts erasing at once
-    /// while requests and geometry work still wait for native dismissal.
+    /// The menu action starts erasing at once, and the target background starts
+    /// loading with it. Session requests and geometry work still wait for native dismissal.
     @MainActor
     func beginCircuitExitPreview(_ targetID: String) {
         guard targetID != displayedCircuitID, !isCircuitTransitioning,
               circuitSwitchPresentation.targetID != targetID else { return }
         circuitSwitchPresentation.targetID = targetID
         circuitSwitchPresentation.exitStartedAt = Date()
+        if let target = availableCircuits.first(where: { circuitIdentifier($0) == targetID }) {
+            circuitSwitchPresentation.background = Task { try await PrototypeMapServer.shared.background(for: target) }
+        } else { circuitSwitchPresentation.background = nil }
         if prototype3DPresented {
             circuitSwitchWas3D = true
             if circuitSceneMode != .exitingForSwitch {
@@ -403,7 +412,7 @@ extension CircuitView {
             // Wait for the renderer's real flat frame, rather than guessing its
             // completion from a wall-clock duration while frames may be late.
             while circuitSceneMode == .exitingForSwitch && !circuit3DExitFinished
-                    && isCircuitPageVisible && scenePhase == .active {
+                    && isCircuitPageVisible && scenePhase != .background {
                 try await sleepForTransition(1.0/60.0)
             }
             try Task.checkCancellation()
@@ -411,7 +420,11 @@ extension CircuitView {
             circuitSwitchPresentation.isLoading = true
             await Task.yield()
             diagnostics.log("CIRCUIT_SWITCH phase=black-loading target=\(targetID)")
-            let preparedMap = await prepareGeographicBackground(circuit)
+            let preparedMap: CircuitPreparedMap?
+            if let background = circuitSwitchPresentation.background {
+                do { preparedMap = try await background.value; prototype2DMapError = nil }
+                catch { preparedMap = nil; prototype2DMapError = error.localizedDescription } // The track still shows.
+            } else { preparedMap = await prepareGeographicBackground(circuit) }
             await Task.yield()
             try Task.checkCancellation()
             diagnostics.log("CIRCUIT_SWITCH phase=install target=\(targetID)")
@@ -563,5 +576,92 @@ extension CircuitView {
 
             errorMessage = CircuitL10n.format("Error loading %@: %@", circuit.metadata.circuit, error.localizedDescription)
         }
+    }
+
+    @MainActor
+    func fetchWithRetry<T>(
+        _ operation: @escaping () async throws -> T,
+        maxAttempts: Int = 6
+    ) async throws -> T {
+        var lastError: Error?
+
+        for attempt in 1...maxAttempts {
+            do {
+                return try await operation()
+            } catch {
+                lastError = error
+                guard attempt < maxAttempts else { break }
+
+                do {
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                } catch {
+                    throw CancellationError()
+                }
+            }
+        }
+
+        throw lastError ?? URLError(.unknown)
+    }
+
+    @MainActor
+    func updateTeamColoursFromReplay() {
+        var colours: [String: String] = [:]
+        for driver in replayDrivers {
+            let team = TeamNameHelper.normalized(driver.team_name ?? "")
+            let colour = (driver.team_colour ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !team.isEmpty && !colour.isEmpty { colours[team] = colour }
+        }
+        teamColoursHex = colours
+    }
+
+    @MainActor
+    func loadTeamColours(
+        preferredSessionKey: Int?
+    ) async {
+        func fetchDrivers(sessionKey: String) async throws -> [CircuitReplayDriver] {
+            try await fetchCircuitSessionOptions([CircuitReplayDriver].self, endpoint: "drivers",
+                filters: ["session_key": sessionKey])
+        }
+
+        var colourMap: [String: String] = [:]
+
+        if let preferredSessionKey {
+            do {
+                let drivers = try await fetchDrivers(
+                    sessionKey: "\(preferredSessionKey)"
+                )
+
+                for driver in drivers {
+                    let team = TeamNameHelper.normalized(driver.team_name ?? "")
+                    let colour = (driver.team_colour ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                    guard !team.isEmpty, !colour.isEmpty else { continue }
+                    colourMap[team] = colour
+                }
+
+            } catch is CancellationError {
+                return
+            } catch {
+                #if DEBUG
+                print("⚠️ CircuitView selected drivers: \(error)")
+                #endif
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+        teamColoursHex = colourMap
+    }
+
+    func sleepForTransition(_ duration: Double) async throws {
+        guard duration > 0 else { return }
+
+        try await Task.sleep(
+            nanoseconds:
+                UInt64(
+                    duration
+                    * 1_000_000_000
+                )
+        )
     }
 }

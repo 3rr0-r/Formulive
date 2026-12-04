@@ -10,10 +10,14 @@ struct CircuitIdentityDescriptor {
 }
 
 enum CircuitIdentityResolver {
+    /// Un même circuit sous deux noms selon l'année (clé 70 : « Yas Island » 2019-2025, « Yas Marina » 2018 et 2026).
+    nonisolated private static let nameAliases = ["yasmarina": "yasisland"]
+
     nonisolated static func normalized(_ value: String) -> String {
-        value.folding(options: [.diacriticInsensitive, .caseInsensitive],
-                      locale: Locale(identifier: "en_US_POSIX"))
+        let name = value.folding(options: [.diacriticInsensitive, .caseInsensitive],
+                                 locale: Locale(identifier: "en_US_POSIX"))
             .filter { $0.isLetter || $0.isNumber }
+        return nameAliases[name] ?? name
     }
 
     nonisolated private static func eventWords(_ value: String) -> Set<String> {

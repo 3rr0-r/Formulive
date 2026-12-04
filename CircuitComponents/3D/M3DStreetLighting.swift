@@ -7,12 +7,12 @@ import simd
 // Prototype switches: rebuild the app to compare FPS with and without lights.
 nonisolated enum M3DStreetLightStyle {
     static let enabled = true
-    static let spacingMeters: Float = 10
-    static let heightMeters: Float = 7
-    static let poolRadiusMeters: Float = 7.5 // along the road
-    static let poolHalfWidthMeters: Float = 3.2
-    static let roadsideOffsetMeters: Float = 3.5 // synthetic curb estimate
-    static let bulbDiameterMeters: Float = 0.32
+    static let spacingMeters: Float = 28 // lamps alternate between both sides
+    static let heightMeters: Float = 8
+    static let roadsideOffsetMeters: Float = 4.5 // synthetic curb estimate
+    static let armMeters: Float = 1.6 // the head leans over the carriageway
+    static let poleWidthMeters: Float = 0.16
+    static let glowDiameterMeters: Float = 0.9
     static let chunkMeters: Float = 900
 }
 
@@ -24,8 +24,8 @@ nonisolated enum M3DStreetLightGeometry {
         var indices: [UInt32] = []
     }
     struct Batch: Sendable {
-        var pools = Mesh()
         var bulbs = Mesh()
+        var poles = Mesh()
         var count = 0
     }
     struct Result: Sendable {
@@ -84,31 +84,31 @@ nonisolated enum M3DStreetLightGeometry {
             guard seen.insert(stamp).inserted else { return }
             let key=SIMD2(Int(floor(point.x/M3DStreetLightStyle.chunkMeters)),Int(floor(point.y/M3DStreetLightStyle.chunkMeters)))
             var batch=batches.removeValue(forKey: key) ?? Batch()
-            let start=UInt32(batch.pools.positions.count)
             let across=SIMD2(-along.y,along.x)
-            let radius=M3DStreetLightStyle.poolRadiusMeters
-            let halfWidth=M3DStreetLightStyle.poolHalfWidthMeters
-            batch.pools.positions.append(SIMD3(point.x,height(point,lift: 0.18),-point.y))
-            batch.pools.uv.append(SIMD2(0.5,0.5))
-            for k in 0..<8 {
-                let angle=Float(k)*Float.pi/4
-                let offset=along*(cos(angle)*radius)+across*(sin(angle)*halfWidth)
-                let p=point+offset
-                batch.pools.positions.append(SIMD3(p.x,height(p,lift: 0.18),-p.y))
-                batch.pools.uv.append(SIMD2(0.5+cos(angle)/2,0.5+sin(angle)/2))
-                batch.pools.indices += [start,start+1+UInt32(k),start+1+UInt32((k+1)%8)]
+            let side: Float = batch.count % 2 == 0 ? 1 : -1
+            let foot=point+across*(M3DStreetLightStyle.roadsideOffsetMeters*side)
+            let head=point+across*((M3DStreetLightStyle.roadsideOffsetMeters-M3DStreetLightStyle.armMeters)*side)
+            let top=height(foot,lift: M3DStreetLightStyle.heightMeters)
+            func quad(_ mesh: inout Mesh, _ corners: [SIMD3<Float>]) {
+                let first=UInt32(mesh.positions.count)
+                mesh.positions += corners
+                mesh.uv += [SIMD2(0,0),SIMD2(1,0),SIMD2(1,1),SIMD2(0,1)]
+                mesh.indices += [first,first+1,first+2,first,first+2,first+3]
             }
-            let bulbStart=UInt32(batch.bulbs.positions.count)
-            // Small warm-white emitter on the roadside, separate from its
-            // broad, faint pool on the carriageway. No orange 1.4m "beads".
-            let lamp=point+across*M3DStreetLightStyle.roadsideOffsetMeters
-            let diameter=M3DStreetLightStyle.bulbDiameterMeters, half=diameter/2
-            for uv in [SIMD2<Float>(0,0),SIMD2(1,0),SIMD2(1,1),SIMD2(0,1)] {
-                let offset=uv*diameter-SIMD2<Float>(repeating: half)
-                batch.bulbs.positions.append(SIMD3(lamp.x+offset.x,height(lamp,lift: M3DStreetLightStyle.heightMeters),-lamp.y-offset.y))
-                batch.bulbs.uv.append(uv)
+            // Three crossed halos: the head glows from every camera angle, not only from above.
+            let centre=SIMD3(head.x,top,-head.y), half=M3DStreetLightStyle.glowDiameterMeters/2
+            let x=SIMD3(along.x,0,-along.y)*half, z=SIMD3(across.x,0,-across.y)*half, y=SIMD3<Float>(0,half,0)
+            for (a,b) in [(x,z),(x,y),(z,y)] {
+                quad(&batch.bulbs,[centre-a-b,centre+a-b,centre+a+b,centre-a+b])
             }
-            batch.bulbs.indices += [bulbStart,bulbStart+1,bulbStart+2,bulbStart,bulbStart+2,bulbStart+3]
+            // Mast (two crossed blades) and arm up to the head.
+            let ground=SIMD3(foot.x,height(foot,lift: 0),-foot.y), mast=SIMD3(foot.x,top,-foot.y)
+            let w=M3DStreetLightStyle.poleWidthMeters/2
+            for blade in [SIMD3(along.x,0,-along.y)*w, SIMD3(across.x,0,-across.y)*w] {
+                quad(&batch.poles,[ground-blade,ground+blade,mast+blade,mast-blade])
+            }
+            let rise=SIMD3<Float>(0,w*2,0)
+            quad(&batch.poles,[mast-rise,centre-rise,centre,mast])
             batch.count += 1; batches[key]=batch
         }
         for road in roads {
@@ -148,20 +148,21 @@ enum M3DStreetLighting {
         return await task.value
     }
 
-    static func texture(emitter: Bool) throws -> TextureResource {
+    /// Halo d'une lampe. La lumière au sol est dessinée par le shader du sol : des disques superposés se découpaient.
+    static func texture() throws -> TextureResource {
         let size=64
         // Additive blending ignores alpha. Bake the radial intensity into RGB,
         // with opaque BLACK outside the pool, so zero light adds exactly zero.
-        let peak: CGFloat = emitter ? 0.95 : 0.22
-        let middle: CGFloat = emitter ? 0.45 : 0.10
+        let peak: CGFloat = 0.7
+        // Warm LED white with a small hot core.
+        let levels: [CGFloat] = [1, 0.55, 0.12, 0.03, 0]
+        let locations: [CGFloat] = [0, 0.14, 0.34, 0.65, 1]
         guard let space=CGColorSpace(name: CGColorSpace.sRGB),
               let context=CGContext(data: nil,width: size,height: size,bitsPerComponent: 8,
                 bytesPerRow: size*4,space: space,bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let gradient=CGGradient(colorsSpace: space,colors: [
-                CGColor(red: peak,green: 0.94*peak,blue: 0.82*peak,alpha: 1),
-                CGColor(red: middle,green: 0.89*middle,blue: 0.70*middle,alpha: 1),
-                CGColor(red: 0,green: 0,blue: 0,alpha: 1)
-              ] as CFArray,locations: [0,0.35,1]) else { throw URLError(.cannotDecodeContentData) }
+              let gradient=CGGradient(colorsSpace: space,colors: levels.map {
+                CGColor(red: $0*peak,green: 0.87*$0*peak,blue: 0.66*$0*peak,alpha: 1)
+              } as CFArray,locations: locations) else { throw URLError(.cannotDecodeContentData) }
         context.setFillColor(CGColor(gray: 0,alpha: 1))
         context.fill(CGRect(x: 0,y: 0,width: size,height: size))
         context.drawRadialGradient(gradient,startCenter: CGPoint(x: 32,y: 32),startRadius: 0,
@@ -191,8 +192,8 @@ enum M3DStreetLighting {
         let container=Entity(); container.name="prototype_street_lighting"
         let program = await additiveProgram()
         try Task.checkCancellation()
-        func material(emitter: Bool) throws -> UnlitMaterial {
-            let glowTexture=try texture(emitter: emitter)
+        func material() throws -> UnlitMaterial {
+            let glowTexture=try texture()
             var material=UnlitMaterial(program: program)
             material.color = .init(tint: .white,texture: .init(glowTexture))
             // Keep the additive program; do not replace it with alpha blending.
@@ -201,18 +202,25 @@ enum M3DStreetLighting {
             material.faceCulling = .none
             return material
         }
-        let poolMaterial=try material(emitter: false)
-        let bulbMaterial=try material(emitter: true)
+        let bulbMaterial=try material()
+        // Lit, not additive: setIntensity leaves it alone and the moon shapes it.
+        var poleMaterial=PhysicallyBasedMaterial()
+        poleMaterial.baseColor = .init(tint: UIColor(white: 0.16, alpha: 1))
+        poleMaterial.roughness = 0.8
+        poleMaterial.faceCulling = .none
         for (index,batch) in geometry.batches.enumerated() {
             try Task.checkCancellation()
-            for (name,mesh) in [("pools",batch.pools),("bulbs",batch.bulbs)] {
+            let parts: [(String,M3DStreetLightGeometry.Mesh,any RealityKit.Material)] = [
+                ("bulbs",batch.bulbs,bulbMaterial),("poles",batch.poles,poleMaterial)]
+            for (name,mesh,material) in parts {
                 var descriptor=MeshDescriptor(name: "street-\(index)-\(name)")
                 descriptor.positions=MeshBuffers.Positions(mesh.positions)
                 descriptor.textureCoordinates=MeshBuffers.TextureCoordinates(mesh.uv)
                 descriptor.primitives = .triangles(mesh.indices)
                 let resource=try await MeshResource(from: [descriptor])
-                let entity=ModelEntity(mesh: resource,materials: [name == "pools" ? poolMaterial : bulbMaterial])
-                entity.components.set(ModelSortGroupComponent(group: sortGroup,order: 3))
+                let entity=ModelEntity(mesh: resource,materials: [material])
+                // Only the additive passes join the ordered ground sorting.
+                if name != "poles" { entity.components.set(ModelSortGroupComponent(group: sortGroup,order: 3)) }
                 entity.components.set(DynamicLightShadowComponent(castsShadow: false))
                 container.addChild(entity)
             }

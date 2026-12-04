@@ -4,33 +4,38 @@ import Foundation
 import UIKit
 import CryptoKit
 
-nonisolated let CIRCUIT_DEBUG_PERFORMANCE = true
-nonisolated let CIRCUIT_DEBUG_PERFORMANCE_LOGS = true
+nonisolated var CIRCUIT_DEBUG_PERFORMANCE: Bool { AppDebug.isOn(AppDebug.Key.performance) }
+// Journalisation des performances : réservée aux builds DEBUG, afin que les
+// builds Release n'exécutent ni l'overlay de mesure invisible ni l'écriture
+// du journal sur disque.
+#if DEBUG
+nonisolated var CIRCUIT_DEBUG_PERFORMANCE_LOGS: Bool { AppDebug.isOn(AppDebug.Key.performanceLogs) }
+#else
+nonisolated var CIRCUIT_DEBUG_PERFORMANCE_LOGS: Bool { false }
+#endif
 nonisolated let CIRCUIT_TARGET_FPS: Double = 120
 nonisolated let circuitComparisonLeadIn: TimeInterval = 10
 
 struct CircuitView: View {
-    @Environment(\.circuitLapComparison) private var lapComparison
-    @State private var lapComparisonSamples: [Int: [CircuitLocationSample]] = [:]
-    @State private var lapComparisonBounds: CGRect = .null
-    @State private var lapComparisonError: String?
-    @State private var lapComparisonRetry = 0
-    @State private var lapComparisonCircuit: FIACircuit?
-    @State private var lapComparisonGPSError: String?
-    @State private var lapComparisonGPSRetry = 0
-    @State private var lapComparisonZoom: Double? = 1
-    @Environment(\.appBottomMenuTrailingSpace) private var appBottomMenuTrailingSpace
-    @Environment(\.appBottomMenuBottomSpace) private var appBottomMenuBottomSpace
-    @Environment(\.appBottomControlsOffset) private var appBottomControlsOffset
-    @Environment(\.appBottomFilterPadding) private var appBottomFilterPadding
-    @Environment(\.horizontalSizeClass) private var circuitHorizontalSizeClass
+    @Environment(\.circuitLapComparison) var lapComparison
+    @State var lapState = CircuitLapComparisonState()
+    @Environment(\.appBottomMenuTrailingSpace) var appBottomMenuTrailingSpace
+    @Environment(\.appBottomMenuBottomSpace) var appBottomMenuBottomSpace
+    @Environment(\.appBottomControlsOffset) var appBottomControlsOffset
+    @Environment(\.appBottomFilterPadding) var appBottomFilterPadding
+    @Environment(\.horizontalSizeClass) var circuitHorizontalSizeClass
     @State var usesVerticalCircuitToolbar = false
     @State var duoCircuitFooterHeight: CGFloat = 44
     @State var duoCircuitRailBottom: CGFloat = 0
     @StateObject private var duoFactsNavigation = CircuitDuoFactsRouter()
-    @Environment(\EnvironmentValues.appDuoControlsMargin) private var duoControlsMargin: CGFloat
-    private var topControlsHorizontalMargin: CGFloat { usesVerticalCircuitToolbar ? duoControlsMargin : 8 }
-    private var topControlsVerticalMargin: CGFloat { usesVerticalCircuitToolbar ? duoControlsMargin : 4 }
+    @Environment(\EnvironmentValues.appDuoControlsMargin) var duoControlsMargin: CGFloat
+    var topControlsHorizontalMargin: CGFloat { usesVerticalCircuitToolbar ? duoControlsMargin : 8 }
+    var circuitIsZoomed: Bool { followedDriverNumber != nil || focusedMarkerLabel != nil }
+    /// Zoomé, la colonne de droite s'aligne sur le bouton du menu (16 pt) : tout reste sur une verticale.
+    var sessionRailHorizontalMargin: CGFloat {
+        !usesVerticalCircuitToolbar && circuitIsZoomed ? 16 : topControlsHorizontalMargin
+    }
+    var topControlsVerticalMargin: CGFloat { usesVerticalCircuitToolbar ? duoControlsMargin : 4 }
 
     @AppStorage("prototype3DEnabled") var prototype3DEnabled = true
     @State var circuitSceneMode: CircuitSceneMode = .twoD
@@ -43,14 +48,17 @@ struct CircuitView: View {
     @State var isCircuitPageVisible = false
     // Jouée une seule fois après le premier chargement, jamais réinitialisée
     // par une sélection de circuit ou par l'ouverture du menu global.
-    @State private var haveCircuitControlsAppeared = false
+    @State var haveCircuitControlsAppeared = false
     @AppStorage("appLanguage") var circuitAppLanguage = "system"
     @Environment(F1Selection.self) var f1Selection
 
     @AppStorage("circuitRealisticSunlight") var realisticSunlight = false
     @State var solarClock = M3DSolarClock()
     @State var isSolarTimePresented = false
-    @State private var downloadedAssetsRevision = UUID()
+    /// Pastille de la carte actuellement saisie (appui long) : clé, position d'origine et point de départ du doigt.
+    @State var markerGrab: (key: String, startOffset: CGSize, startPoint: CGPoint)?
+    @State var markerRevision = 0
+    @State var downloadedAssetsRevision = UUID()
     @State var availableCircuits: [FIACircuit] = []
     @State var circuitCalendarDates: [Int: [String: Date]] = [:]
 
@@ -73,7 +81,7 @@ struct CircuitView: View {
     func loadCircuitCalendar() async {
         let year = circuitBrowsingYear
         var delay: Double = 10
-        while !Task.isCancelled, isCircuitPageVisible, scenePhase == .active, year == circuitBrowsingYear {
+        while !Task.isCancelled, isCircuitPageVisible, scenePhase != .background, year == circuitBrowsingYear {
             if await loadCircuitCalendarPass() { return }
             guard !Task.isCancelled, year == circuitBrowsingYear else { return }
             #if DEBUG
@@ -114,7 +122,9 @@ struct CircuitView: View {
         } catch {
             if Task.isCancelled { return true }
             requestsFailed = true
+            #if DEBUG
             print("Circuit calendar \(year): \(error)")
+            #endif
         }
         if dates.count < availableCircuits.count {
             do {
@@ -138,14 +148,20 @@ struct CircuitView: View {
             } catch {
                 if Task.isCancelled { return true }
                 requestsFailed = true
+                #if DEBUG
                 print("Circuit session calendar \(year): \(error)")
+                #endif
             }
         }
         guard !Task.isCancelled, year == circuitBrowsingYear else { return true }
         if !dates.isEmpty { circuitCalendarDates[year] = dates }
+        #if DEBUG
         print("Circuit calendar \(year): \(dates.count)/\(availableCircuits.count) dated circuits")
+        #endif
         for circuit in availableCircuits where dates[circuitIdentifier(circuit)] == nil {
+            #if DEBUG
             print("Circuit calendar missing date: \(circuit.metadata.event) / \(circuit.metadata.circuit)")
+            #endif
         }
         return !requestsFailed
     }
@@ -164,6 +180,12 @@ struct CircuitView: View {
     @State var circuitBottomSelectorsHeight: CGFloat = 44
     @State var isSpeedEditorOpen = false
     @State var followsSessionLive = false
+    @State var liveFeed: CircuitLiveFeed?
+    @State var liveStatus: CircuitLiveStatus?
+    /// Retard réglé par appui long sur le bouton rouge, pour caler le direct sur une vidéo.
+    @State var liveVideoDelay: Double = 0
+    @State var autoSelectedLiveSession: Int?
+    @State var liveCircuitSwitch: Int?
     @State var isScrubbingSession = false
     @State var resumeAfterScrubbing = false
     @State var replayDrivers: [CircuitReplayDriver] = []
@@ -396,7 +418,7 @@ struct CircuitView: View {
                     .presentationDragIndicator(.visible)
                     .presentationBackground(.clear)
             }
-            .sheet(isPresented: Binding(get: { !usesVerticalCircuitToolbar && isPitLanePresented },
+            .sheet(isPresented: Binding(get: { !usesDuoInfoPanel && isPitLanePresented },
                                        set: { isPitLanePresented = $0 })) {
                 VStack(spacing: 0) {
                     pitLaneHeader
@@ -434,6 +456,11 @@ struct CircuitView: View {
         return names
     }
 
+    /// Le panneau latéral couvre la moitié gauche : les commandes placées dessous s'effacent.
+    var sidePanelIsOpen: Bool {
+        usesDuoInfoPanel && (isCircuitInfoPresented || isPenaltiesPresented || isPitLanePresented)
+    }
+
     var usesDuoInfoPanel: Bool {
         usesVerticalCircuitToolbar && circuitHorizontalSizeClass == .regular
     }
@@ -464,7 +491,11 @@ struct CircuitView: View {
                     let railTop: CGFloat = driverTelemetryIsVisible
                         ? max(160, topControlsVerticalMargin + telemetryPanelHeight + 12)
                         : topControlsVerticalMargin
-                    let railHeight = max(100, viewport.size.height - bottomClearance - railTop - 68)
+                    // Vue zoomée : le filtre est au-dessus du menu, la colonne de droite s'arrête avant lui.
+                    let filterBottom: CGFloat = circuitIsZoomed
+                        ? (appBottomFilterPadding ?? bottomClearance + 68) : bottomClearance + 16
+                    let railHeight = max(100, viewport.size.height - railTop
+                        - max(bottomClearance + 68, circuitIsZoomed ? filterBottom + 52 : 0))
                     ZStack {
                         ZStack {
                             Color.clear
@@ -472,13 +503,15 @@ struct CircuitView: View {
                                 .gesture(
                                     DragGesture(minimumDistance: 4)
                                         .onChanged { value in
-                                            if isPaddockExpanded { updatePaddockDrag(value, size: sceneRect.size) }
+                                            if isPaddockExpanded { updatePaddockDrag(translation: value.translation.width, size: sceneRect.size) }
                                         }
                                         .onEnded { value in
-                                            if isPaddockExpanded { endPaddockDrag(value, size: sceneRect.size) }
+                                            if isPaddockExpanded { endPaddockDrag(translation: value.translation.width,
+                                                predicted: value.predictedEndTranslation.width, size: sceneRect.size) }
                                         }, including: isPaddockExpanded ? .all : .none
                                 )
                                 .simultaneousGesture(circuitTapGesture(mediaWasOpen: activeSessionPanel == .media && circuitCommandsAreVisible))
+                                .simultaneousGesture(markerDragGesture)
                                 .allowsHitTesting(!prototype3DPresented)
                         }
                         .frame(width: viewport.size.width, height: viewport.size.height)
@@ -525,6 +558,7 @@ struct CircuitView: View {
                                         followCameraStartPoint: followCameraStartPoint,
                                         followCameraTransitionStart: followCameraTransitionStart,
                                         hitMap: sceneHitMap,
+                                        markerRevision: markerRevision,
                                         focusProgress: focusProgress,
                                         focusX: Double(focusPoint.x), focusY: Double(focusPoint.y),
                                         focusScale: focusScale,
@@ -534,6 +568,7 @@ struct CircuitView: View {
                                         isSessionWeatherVisible ? sessionWeather : nil)
                                     .background(Color.black)
                                     .opacity(prototype3DPresented ? 0 : 1)
+                                    .transaction(value: prototype3DPresented) { $0.animation = nil }
                                     .zIndex(1)
                                     if prototype3DWasRequested && circuit3DIsAvailable, let activeCircuit = displayedCircuit {
                                         CircuitPrototype3DCanvas(
@@ -592,8 +627,14 @@ struct CircuitView: View {
                                             focusX: Double(focusPoint.x), focusY: Double(focusPoint.y),
                                             focusScale: focusScale,
                                             sceneRect: sceneRect.offsetBy(dx: -drawingOrigin.x, dy: -drawingOrigin.y),
+                                            pushedUp: isSolarTimePresented,
                                             onTap: { [mediaWasOpen = activeSessionPanel == .media, commandsWereHidden = !circuitCommandsAreVisible] point in
                                                 handleCircuit3DTap(point, mediaWasOpen: mediaWasOpen, commandsWereHidden: commandsWereHidden)
+                                            },
+                                            onPaddockPan: { translation, predicted, ended in
+                                                guard isPaddockExpanded else { return }
+                                                if ended { endPaddockDrag(translation: translation, predicted: predicted, size: sceneRect.size) }
+                                                else { updatePaddockDrag(translation: translation, size: sceneRect.size) }
                                             },
                                             onDriver: { [mediaWasOpen = activeSessionPanel == .media, commandsWereHidden = !circuitCommandsAreVisible] number in
                                                 handleCircuit3DDriverTap(number, mediaWasOpen: mediaWasOpen, commandsWereHidden: commandsWereHidden)
@@ -638,9 +679,9 @@ struct CircuitView: View {
                             .padding(.horizontal, topControlsHorizontalMargin)
                             .padding(.top, topControlsVerticalMargin)
                             .offset(y: circuitCommandsAreVisible ? 0 : -110)
-                            .opacity(circuitCommandsAreVisible ? 1 : 0)
-                            .allowsHitTesting(circuitCommandsAreVisible)
-                            .accessibilityHidden(!circuitCommandsAreVisible)
+                            .opacity(circuitCommandsAreVisible && !sidePanelIsOpen ? 1 : 0)
+                            .allowsHitTesting(circuitCommandsAreVisible && !sidePanelIsOpen)
+                            .accessibilityHidden(!circuitCommandsAreVisible || sidePanelIsOpen)
                             .animation(.easeInOut(duration: 0.35), value: circuitCommandsAreVisible)
                             .zIndex(30)
 
@@ -669,9 +710,9 @@ struct CircuitView: View {
                                 ? duoControlsMargin
                                 : bottomClearance + 16)
                             .offset(y: (circuitCommandsAreVisible ? 0 : 100) + (usesVerticalCircuitToolbar ? 0 : appBottomControlsOffset))
-                            .opacity(circuitCommandsAreVisible ? 1 : 0)
-                            .allowsHitTesting(circuitCommandsAreVisible)
-                            .accessibilityHidden(!circuitCommandsAreVisible)
+                            .opacity(circuitCommandsAreVisible && !sidePanelIsOpen ? 1 : 0)
+                            .allowsHitTesting(circuitCommandsAreVisible && !sidePanelIsOpen)
+                            .accessibilityHidden(!circuitCommandsAreVisible || sidePanelIsOpen)
                             .animation(.easeInOut(duration: 0.35), value: circuitCommandsAreVisible)
                             .zIndex(30)
                         }
@@ -686,15 +727,13 @@ struct CircuitView: View {
                                 }
                             }
                             .padding(.leading, 16)
-                            .padding(.trailing, 16 + appBottomMenuTrailingSpace)
-                            .padding(.bottom, followedDriverNumber != nil
-                                ? (appBottomFilterPadding ?? bottomClearance + 118)
-                                : bottomClearance + 16)
+                            .padding(.trailing, 16 + (circuitIsZoomed ? 0 : appBottomMenuTrailingSpace))
+                            .padding(.bottom, filterBottom)
                             .offset(y: (circuitCommandsAreVisible ? 0 : 100) + appBottomControlsOffset)
                             .opacity(circuitCommandsAreVisible ? 1 : 0)
                             .allowsHitTesting(circuitCommandsAreVisible)
                             .accessibilityHidden(!circuitCommandsAreVisible)
-                            .animation(.easeInOut(duration: 0.35), value: followedDriverNumber)
+                            .animation(.easeInOut(duration: 0.35), value: circuitIsZoomed)
                             .animation(.spring(response: 0.42, dampingFraction: 0.86), value: appBottomFilterPadding)
                             .animation(.easeInOut(duration: 0.25), value: activeSessionPanel)
                             .animation(.easeInOut(duration: 0.35), value: circuitCommandsAreVisible)
@@ -718,8 +757,9 @@ struct CircuitView: View {
                                 }
                                 Spacer(minLength: 0)
                             }
-                            .padding(.horizontal, topControlsHorizontalMargin)
+                            .padding(.horizontal, sessionRailHorizontalMargin)
                             .padding(.top, railTop)
+                            .animation(.easeInOut(duration: 0.35), value: circuitIsZoomed)
                             .animation(.easeInOut(duration: 0.25), value: driverTelemetryIsVisible)
                             .zIndex(32)
                         }
@@ -831,7 +871,7 @@ struct CircuitView: View {
 
                         // MARK: - Indicateur d'informations
                         if !isPaddockExpanded, gridPresentation.session == nil,
-                           followedDriverNumber == nil, !isCircuitTransitioning,
+                           followedDriverNumber == nil, !isCircuitTransitioning, !sidePanelIsOpen,
                            (displayedCircuit ?? selectedCircuit) != nil {
                             VStack {
                                 Spacer()
@@ -886,7 +926,7 @@ struct CircuitView: View {
                                 if usesVerticalCircuitToolbar { return }
                                 guard circuitCommandsAreVisible, activeSessionPanel == .media,
                                       !(selectedCircuitSession != nil && CGRect(
-                                        x: viewport.size.width - topControlsHorizontalMargin - 44,
+                                        x: viewport.size.width - sessionRailHorizontalMargin - 44,
                                         y: railTop, width: 44, height: 44).contains(tap.location)),
                                       !mediaControlsRect.isEmpty,
                                       !mediaControlsRect.contains(tap.location) else { return }
@@ -917,8 +957,13 @@ struct CircuitView: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            CircuitLoadingIndicator(diameter: 20, label: "Loading circuit",
-                isLoading: trackPoints.isEmpty && errorMessage == nil && isCircuitPageVisible)
+            HStack(spacing: 10) {
+                CircuitLoadingIndicator(diameter: 20, label: "Loading circuit",
+                    isLoading: trackPoints.isEmpty && errorMessage == nil && isCircuitPageVisible)
+                if isCircuitPageVisible, let fraction = CircuitDownloadProgress.shared.fraction {
+                    ProgressView(value: fraction).frame(width: 90)
+                }
+            }
                 .padding(.leading, topControlsHorizontalMargin)
                 .padding(.top, topControlsVerticalMargin)
         }
@@ -938,9 +983,10 @@ struct CircuitView: View {
             CircuitSwitchCover(presentation: circuitSwitchPresentation, pageVisible: isCircuitPageVisible)
         }
         .overlay(alignment: .topLeading) {
-            if (CIRCUIT_DEBUG_PERFORMANCE || CIRCUIT_DEBUG_PERFORMANCE_LOGS) && isCircuitPageVisible {
+            // Affichage visible : overlay global (DebugOverlay). Ici seulement le moniteur caché des journaux.
+            if CIRCUIT_DEBUG_PERFORMANCE_LOGS && !CIRCUIT_DEBUG_PERFORMANCE && isCircuitPageVisible {
                 CircuitPerformanceOverlay()
-                    .opacity(CIRCUIT_DEBUG_PERFORMANCE ? 1 : 0)
+                    .opacity(0)
                     .padding(.leading, 8).padding(.top, 8)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
@@ -955,9 +1001,9 @@ struct CircuitView: View {
                 if height > 0, abs(height - telemetryPanelHeight) > 0.5 { telemetryPanelHeight = height }
             }
             .sheet(isPresented: Binding(
-                get: { isPenaltiesPresented && !usesVerticalCircuitToolbar },
+                get: { isPenaltiesPresented && !usesDuoInfoPanel },
                 set: { value in
-                    if !usesVerticalCircuitToolbar { isPenaltiesPresented = value }
+                    if !usesDuoInfoPanel { isPenaltiesPresented = value }
                 })) {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     CircuitRaceDecisionsSheet(items: visiblePenaltyMessages,
@@ -982,6 +1028,13 @@ struct CircuitView: View {
                     }
                     if let error = prototype3DError ?? prototype2DMapError {
                         Text(error).font(.caption).foregroundStyle(.orange).frame(maxWidth: 260)
+                        if prototype2DMapError != nil {
+                            Button("Retry") {
+                                prototype2DMapError = nil
+                                Task { await loadCircuitCollection(refresh: true) }
+                            }
+                            .font(.caption.weight(.semibold)).buttonStyle(.bordered)
+                        }
                     }
                 }
                 .padding(.trailing, topControlsHorizontalMargin)
@@ -998,7 +1051,7 @@ struct CircuitView: View {
                     .appControlEntrance(isVisible: haveCircuitControlsAppeared, index: 6)
             }
             .task(id: "grid|\(gridPresentation.selectionID)|\(gridPresentation.session?.id ?? -1)|\(gridPresentation.retry)|\(isCircuitPageVisible)|\(String(describing: scenePhase))|\(isCircuitTransitioning)") {
-                guard isCircuitPageVisible, scenePhase == .active, !isCircuitTransitioning else { return }
+                guard isCircuitPageVisible, scenePhase != .background, !isCircuitTransitioning else { return }
                 await loadCircuitGrid()
             }
             .task(id: circuitSceneMode) { await finishSceneHandoff() }
@@ -1063,6 +1116,7 @@ struct CircuitView: View {
 
     private var circuitPlaybackLifecycle: some View {
         circuitSceneLifecycle
+            .task(id: liveAutoSelectionID) { selectLiveSessionIfNeeded() }
             .task(id: "calendar|\(circuitBrowsingYear)|\(availableCircuits.count)|\(isCircuitPageVisible)|\(String(describing: scenePhase))") {
                 await loadCircuitCalendar()
             }
@@ -1093,11 +1147,11 @@ struct CircuitView: View {
                 }
             }
             .task(id: "\(circuitSessionsRequestID)|\(selectedCircuitSessionKey ?? -1)|\(replayRetryGeneration)|\(isCircuitPageVisible)|\(String(describing: scenePhase))|\(isCircuitTransitioning)") {
-                guard isCircuitPageVisible, scenePhase == .active, !isCircuitTransitioning else { return }
+                guard isCircuitPageVisible, scenePhase != .background, !isCircuitTransitioning else { return }
                 await runSessionPlayback()
             }
             .task(id: "\(selectedCircuitSessionKey ?? -1)|\(isCircuitPageVisible)|\(String(describing: scenePhase))") {
-                guard isCircuitPageVisible, scenePhase == .active, let session = selectedCircuitSessionKey else { return }
+                guard isCircuitPageVisible, scenePhase != .background, let session = selectedCircuitSessionKey else { return }
                 await refreshStrategyForecasts(session: session)
             }
             .onChange(of: isFollowCardExpanded) { _, expanded in
@@ -1161,39 +1215,21 @@ struct CircuitView: View {
             }
             .overlay(alignment: .leading) {
                 GeometryReader { geometry in
-                    if usesVerticalCircuitToolbar, isCircuitInfoPresented || isPenaltiesPresented || isPitLanePresented {
+                    if usesDuoInfoPanel, isCircuitInfoPresented || isPenaltiesPresented || isPitLanePresented {
                         Group {
-                            if usesDuoInfoPanel {
-                                if isPitLanePresented {
-                                    VStack(spacing: 0) {
-                                        Spacer(minLength: 0)
-                                        circuitDuoInfoPanel
-                                            .frame(height: min(pitLaneContentHeight + 64,
-                                                max(0, geometry.size.height * 0.5 - duoControlsMargin)))
-                                            .padding(duoControlsMargin)
-                                    }
-                                    .frame(width: geometry.size.width / 2, height: geometry.size.height)
-                                } else {
-                                    circuitDuoInfoPanel
-                                        .padding(duoControlsMargin)
-                                        .frame(width: geometry.size.width / 2, height: geometry.size.height)
-                                }
-                            } else {
-                                let availableHeight = max(0, geometry.size.height - 2 * duoControlsMargin)
-                                let fraction: CGFloat = circuitInfoDetent == .large ? 0.92 : 0.58
-                                let panelHeight = isPitLanePresented
-                                    ? min(pitLaneContentHeight + 85, availableHeight,
-                                        max(0, geometry.size.height * 0.5 - duoControlsMargin))
-                                    : min(availableHeight, max(220, geometry.size.height * fraction))
+                            if isPitLanePresented {
                                 VStack(spacing: 0) {
                                     Spacer(minLength: 0)
                                     circuitDuoInfoPanel
-                                        .frame(height: panelHeight)
+                                        .frame(height: min(pitLaneContentHeight + 64,
+                                            max(0, geometry.size.height * 0.5 - duoControlsMargin)))
                                         .padding(duoControlsMargin)
                                 }
-                                // Cette géométrie exclut la toolbar latérale.
-                                // Le panneau ne présente aucun contrôleur modal.
-                                .frame(width: geometry.size.width, height: geometry.size.height)
+                                .frame(width: geometry.size.width / 2, height: geometry.size.height)
+                            } else {
+                                circuitDuoInfoPanel
+                                    .padding(duoControlsMargin)
+                                    .frame(width: geometry.size.width / 2, height: geometry.size.height)
                             }
                         }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -1203,12 +1239,11 @@ struct CircuitView: View {
                 .animation(.easeInOut(duration: 0.3), value: isCircuitInfoPresented)
                 .animation(.easeInOut(duration: 0.3), value: isPenaltiesPresented)
                 .animation(.easeInOut(duration: 0.25), value: pitLaneContentHeight)
-                .animation(.easeInOut(duration: 0.3), value: circuitInfoDetent)
             }
             .sheet(isPresented: Binding(
-                get: { isCircuitInfoPresented && !usesVerticalCircuitToolbar },
+                get: { isCircuitInfoPresented && !usesDuoInfoPanel },
                 set: { value in
-                    if !usesVerticalCircuitToolbar { isCircuitInfoPresented = value }
+                    if !usesDuoInfoPanel { isCircuitInfoPresented = value }
                 }), onDismiss: resumePendingDriverFollow) {
                 circuitDetailsSheet
             }
@@ -1225,38 +1260,6 @@ struct CircuitView: View {
             .presentationBackground(.clear)
             .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             .presentationCornerRadius(30)
-            .presentationContentInteraction(.scrolls)
-    }
-
-    private var circuitDuoCompactHandle: some View {
-        Capsule()
-            .fill(Color.white.opacity(0.4))
-            .frame(width: 36, height: 5)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                AppHaptics.shared.play(.tap)
-                withAnimation(.easeInOut(duration: 0.3)) {
-                    if !isPitLanePresented {
-                        circuitInfoDetent = circuitInfoDetent == .large ? .medium : .large
-                    }
-                }
-            }
-            .gesture(DragGesture(minimumDistance: 12).onEnded { value in
-                if abs(value.translation.height) > 30 { AppHaptics.shared.play(.snap) }
-                withAnimation(.easeInOut(duration: 0.3)) {
-                    if isPitLanePresented {
-                        if value.translation.height > 30 { isPitLanePresented = false }
-                    } else if value.translation.height < -30 { circuitInfoDetent = .large }
-                    else if value.translation.height > 30 {
-                        if circuitInfoDetent == .large { circuitInfoDetent = .medium }
-                        else { isCircuitInfoPresented = false; isPenaltiesPresented = false; isPitLanePresented = false }
-                    }
-                }
-            })
-            .accessibilityLabel(CircuitL10n.text("Expand circuit information"))
-            .accessibilityAddTraits(.isButton)
     }
 
     private var circuitDuoPresentedContent: some View {
@@ -1299,7 +1302,6 @@ struct CircuitView: View {
             // Aucun deuxième fond/verre n'est ajouté autour de la fermeture.
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
-                    if !usesDuoInfoPanel { circuitDuoCompactHandle }
                     HStack(spacing: 10) {
                         if isPitLanePresented {
                             pitLaneHistoryButton
@@ -1479,837 +1481,4 @@ struct CircuitView: View {
     CircuitView()
         .environment(F1Selection())
         .environment(AppMenuInteractionCoordinator())
-}
-
-// The results screen owns the playback controls. CircuitView owns the map,
-// calibration, camera and car markers in both presentation modes.
-nonisolated struct CircuitComparisonClock: Sendable {
-    let gpsStart: TimeInterval
-    let rate: Double
-
-    func replayTime(forGPS time: TimeInterval) -> TimeInterval { (time - gpsStart) * rate }
-    func gpsTime(forReplay time: TimeInterval) -> TimeInterval { gpsStart + time / rate }
-}
-
-nonisolated struct CircuitComparisonSpeedSample: Sendable {
-    let time: TimeInterval
-    let kilometresPerHour: Double
-}
-
-struct CircuitLapComparison {
-    struct Lap {
-        let driver: Int
-        let code: String
-        let colour: String?
-        let duration: TimeInterval
-        let sectors: [TimeInterval?]
-        let speedSamples: [CircuitComparisonSpeedSample]
-        let rawSamples: [CircuitLocationSample]
-    }
-
-    let year: Int
-    let eventTitle: String
-    let archiveURL: URL
-    let session: CircuitSessionOption
-    let laps: [Lap]
-    let visibleDrivers: Set<Int>
-    let duelOrder: [Int]
-    let cursor: TimeInterval
-    let duration: TimeInterval
-    let playbackAnchor: Date?
-    let playbackStartCursor: TimeInterval
-    var playing: Bool { playbackAnchor != nil }
-    let duelPanelVisible: Bool
-    let seek: (TimeInterval) -> Void
-    let togglePlayback: () -> Void
-    let onReady: ([Int: CircuitComparisonClock]?) -> Void
-}
-
-nonisolated private struct CircuitLapComparisonKey: EnvironmentKey {
-    static var defaultValue: CircuitLapComparison? { nil }
-}
-
-extension EnvironmentValues {
-    var circuitLapComparison: CircuitLapComparison? {
-        get { self[CircuitLapComparisonKey.self] }
-        set { self[CircuitLapComparisonKey.self] = newValue }
-    }
-}
-
-private extension CircuitView {
-    func lapComparisonPresentation(_ input: CircuitLapComparison) -> some View {
-        GeometryReader { viewport in
-            if let lapComparisonError {
-                VStack(spacing: 10) {
-                    Text(lapComparisonError)
-                        .font(.footnote)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.secondary)
-                    Button("Réessayer") { lapComparisonRetry += 1 }.font(.caption)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if lapComparisonCircuit == nil {
-                CircuitLoadingIndicator(diameter: 32, label: "Chargement du circuit…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                let scene = circuitDisplaySceneRect(in: viewport.size)
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(SpatialTapGesture().onEnded { tap in
-                        if input.duelOrder.isEmpty {
-                            observeComparisonDriver(at: tap.location, input: input)
-                        }
-                    })
-                    .background {
-                        GeometryReader { drawing in
-                            let origin = drawing.frame(in: .named("lapComparisonSurface")).origin
-                            lapComparisonCanvas(input, sceneRect: scene.offsetBy(dx: -origin.x, dy: -origin.y),
-                                                drawingOrigin: origin)
-                        }
-                        .ignoresSafeArea(.container, edges: .all)
-                    }
-                    .overlay(alignment: .topTrailing) {
-                        if let lapComparisonGPSError {
-                            Button { lapComparisonGPSRetry += 1 } label: {
-                                Image(systemName: "location.slash")
-                                    .frame(width: 44, height: 44)
-                                    .modifier(CircuitControlGlass(shape: Circle()))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Réessayer le calage GPS. " + lapComparisonGPSError)
-                            .padding(.trailing, topControlsHorizontalMargin)
-                            .padding(.top, topControlsVerticalMargin + 54)
-                        } else if input.duration > 0, !lapComparisonSamples.isEmpty {
-                            lapComparisonRail(input, height: viewport.size.height)
-                                .padding(.trailing, topControlsHorizontalMargin)
-                                .padding(.top, topControlsVerticalMargin + (input.duelPanelVisible ? 102 : 54))
-                        }
-                    }
-                    .overlay(alignment: .bottomTrailing) {
-                        comparisonBottomControls(input)
-                            .padding(.trailing, max(68, appBottomMenuTrailingSpace + 16))
-                            .padding(.bottom, appBottomMenuBottomSpace + 16)
-                            .offset(y: appBottomControlsOffset)
-                    }
-                    .transition(.opacity)
-            }
-        }
-        .coordinateSpace(name: "lapComparisonSurface")
-        .task(id: "\(input.session.id)|\(lapComparisonRetry)") {
-            await prepareLapComparison(input)
-        }
-        .task(id: "\(lapComparisonCircuit?.menuID ?? "")|\(input.laps.map(\.driver))|\(lapComparisonGPSRetry)") {
-            guard let circuit = lapComparisonCircuit, !input.laps.isEmpty else { return }
-            await prepareComparisonGPS(input, circuit: circuit)
-        }
-        .onChange(of: activeFilters) { _, _ in updateOverlayAnimationTargets(animated: true) }
-        .onChange(of: input.visibleDrivers) { _, drivers in
-            if let followedDriverNumber, !drivers.contains(followedDriverNumber) {
-                self.followedDriverNumber = nil
-            }
-        }
-        .onChange(of: input.duelOrder.isEmpty) { _, isOverview in
-            lapComparisonZoom = isOverview ? 1 : nil
-        }
-    }
-
-    func comparisonBottomControls(_ input: CircuitLapComparison) -> some View {
-        VStack(alignment: .trailing, spacing: 8) {
-            if !input.duelPanelVisible,
-               let observed = input.laps.first(where: { $0.driver == followedDriverNumber }) {
-                followDriverBubble(comparisonFollowCard(observed, at: input.cursor),
-                                   role: "FOLLOWING", selected: true)
-                    .frame(width: 88)
-            }
-            HStack(spacing: 8) {
-                if !lapComparisonSamples.isEmpty, !input.visibleDrivers.isEmpty {
-                    if input.duelOrder.isEmpty {
-                        comparisonDriverMenu(input)
-                    }
-                    comparisonZoomMenu
-                }
-                filterMenu
-            }
-        }
-    }
-
-    func comparisonFollowCard(_ lap: CircuitLapComparison.Lap, at cursor: TimeInterval) -> CircuitFollowCard {
-        let times = lap.sectors.compactMap { $0 }
-        let sectors: [CircuitSectorColour] = (0..<3).map { index in
-            guard times.count == 3 else { return .waiting }
-            let boundary = times.prefix(index + 1).reduce(0.0, +)
-            return cursor >= boundary ? .yellow : .waiting
-        }
-        return CircuitFollowCard(driverNumber: lap.driver, position: nil, acronym: lap.code,
-                                 teamColour: lap.colour ?? "FFFFFF", gap: "—", gapTitle: "", sectors: sectors)
-    }
-
-    func comparisonDriverMenu(_ input: CircuitLapComparison) -> some View {
-        let visibleLaps = input.laps.filter { input.visibleDrivers.contains($0.driver) }
-        return Menu {
-            Button("Vue d’ensemble") {
-                followedDriverNumber = nil
-                lapComparisonZoom = 1
-            }
-            ForEach(visibleLaps, id: \.driver) { lap in
-                Button {
-                    observeComparisonDriver(lap.driver)
-                } label: {
-                    if followedDriverNumber == lap.driver {
-                        Label(lap.code, systemImage: "checkmark")
-                    } else {
-                        Text(lap.code)
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: "scope").font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .modifier(CircuitControlGlass(shape: Circle()))
-        }
-        .accessibilityLabel("Pilote observé")
-    }
-
-    func observeComparisonDriver(_ driver: Int) {
-        followedDriverNumber = driver
-        if lapComparisonZoom == 1 { lapComparisonZoom = 4 }
-    }
-
-    func observeComparisonDriver(at location: CGPoint, input: CircuitLapComparison) {
-        let snapshot = sceneHitMap.snapshot()
-        guard let transform = snapshot.sourceToScreen else { return }
-        let local = CGPoint(x: location.x - snapshot.origin.x, y: location.y - snapshot.origin.y)
-        let nearest = lapComparisonSamples.compactMap { driver, samples -> (driver: Int, distance: CGFloat)? in
-            guard input.visibleDrivers.contains(driver),
-                  let point = CircuitCarInterpolator.point(in: samples, at: input.cursor) else { return nil }
-            let screen = point.applying(transform)
-            return (driver, hypot(screen.x - local.x, screen.y - local.y))
-        }.min { $0.distance < $1.distance }
-        if let nearest, nearest.distance <= 26 { observeComparisonDriver(nearest.driver) }
-    }
-
-    var comparisonZoomMenu: some View {
-        let automatic = AppHapticMenuItem(id: "auto", title: "Auto", selected: lapComparisonZoom == nil) {
-            lapComparisonZoom = nil
-        }
-        let fixed = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0].map { value in
-            AppHapticMenuItem(id: String(value), title: "×\(Int(value))", selected: lapComparisonZoom == value) {
-                lapComparisonZoom = value
-            }
-        }
-        return AppHapticMenu(items: [automatic] + fixed, accessibilityTitle: "Zoom du comparatif") {
-            Text(lapComparisonZoom.map { "×\(Int($0))" } ?? "Auto")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .modifier(CircuitControlGlass(shape: Circle()))
-        }
-        .buttonStyle(.plain)
-    }
-
-    func lapComparisonRail(_ input: CircuitLapComparison, height: CGFloat) -> some View {
-        let range = input.duration + circuitComparisonLeadIn
-        let progress = min(1, max(0, (input.cursor + circuitComparisonLeadIn) / range))
-        let rulerHeight = min(310, max(120, height - 260)) * (2.0 / 3.0)
-        return VStack(spacing: 10) {
-            sessionIconButton(input.playing ? "pause.fill" : "play.fill",
-                              label: input.playing ? "Pause" : "Lecture", action: input.togglePlayback)
-            Menu {
-                Button("Reculer de 0,01 s") { input.seek(input.cursor - 0.01) }
-                Button("Avancer de 0,01 s") { input.seek(input.cursor + 0.01) }
-            } label: {
-                let milliseconds = Int((abs(input.cursor) * 1000).rounded())
-                let time = String(format: "%d:%02d.%03d", milliseconds / 60_000,
-                                  milliseconds / 1000 % 60, milliseconds % 1000)
-                Text(input.cursor < 0 ? "−" + time : time)
-                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .frame(width: 52, height: 30)
-                    .modifier(CircuitControlGlass(shape: Capsule()))
-            }
-            .accessibilityLabel("Ajuster la position de lecture")
-            CircuitPlaybackTimeRuler(
-                progress: Binding(get: { progress }, set: { input.seek($0 * range - circuitComparisonLeadIn) }),
-                displayedProgress: progress, duration: range, axis: .vertical,
-                editingChanged: { editing in
-                    if editing, input.playing { input.seek(input.cursor) }
-                },
-                majorTickSeconds: 10, minorTickSeconds: 2, secondsPerPoint: 0.42,
-                timeLabelOffset: -circuitComparisonLeadIn, selectionFraction: 1.0 / 3.0
-            )
-            .frame(width: 52, height: rulerHeight)
-        }
-        .frame(width: 52)
-    }
-
-    func lapComparisonCanvas(_ input: CircuitLapComparison, sceneRect: CGRect, drawingOrigin: CGPoint) -> some View {
-        let laps = input.laps.filter { input.visibleDrivers.contains($0.driver) }
-        let samples = lapComparisonSamples.filter { input.visibleDrivers.contains($0.key) }
-        let positions = Dictionary(uniqueKeysWithValues: laps.enumerated().map { ($0.element.driver, $0.offset + 1) })
-        let names = Dictionary(uniqueKeysWithValues: laps.map { ($0.driver, $0.code) })
-        let colours = Dictionary(uniqueKeysWithValues: laps.map { lap in
-            let colour = input.duelOrder.isEmpty ? lap.colour ?? "FFFFFF"
-                : (input.duelOrder.first == lap.driver ? "00C7D9" : "FF9500")
-            return (lap.driver, colour)
-        })
-        let epoch = Date(timeIntervalSince1970: 0)
-        let replay = CircuitSceneReplay(session: input.session.id, positions: positions, teams: names,
-            samples: samples, colours: colours,
-            cursor: epoch.addingTimeInterval(input.playing ? input.playbackStartCursor : input.cursor),
-            anchor: input.playbackAnchor ?? .distantPast, end: epoch.addingTimeInterval(input.duration),
-            playing: input.playing, followingLive: false, speed: 1)
-        let fixedZoom = lapComparisonZoom ?? 1
-        let focus = fixedZoom > 1 && !samples.isEmpty
-        let trackCenter = CGPoint(x: lapComparisonBounds.midX, y: lapComparisonBounds.midY)
-        let focusCenter: CGPoint
-        if focus, !input.duelOrder.isEmpty {
-            let points = samples.values.compactMap { CircuitCarInterpolator.point(in: $0, at: input.cursor) }
-            let sum = points.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.x, y: $0.y + $1.y) }
-            focusCenter = points.isEmpty ? trackCenter
-                : CGPoint(x: sum.x / CGFloat(points.count), y: sum.y / CGFloat(points.count))
-        } else {
-            focusCenter = trackCenter
-        }
-
-        return ZoomableCircuitCanvas(
-            geographicMap: geographicMap, geographicMapOpacity: geographicMapOpacity, geographicMapReveal: 1,
-            geometryRevision: circuitGeometryRevision, wallpaperIsVisible: true,
-            drawingOrigin: drawingOrigin, trackPoints: trackPoints, pitLanePoints: [],
-            pitFacilities: nil, garageGroups: [], teamColoursHex: [:],
-            garageDisplayOffset: .zero, sectorGeometries: sectorGeometries,
-            straightModeGeometries: straightModeGeometries, controlLineGeometry: controlLineGeometry,
-            cornerGeometries: cornerGeometries, speedTrapGeometry: speedTrapGeometry, overtakeGeometries: overtakeGeometries,
-            trackProgress: 1, pitLaneProgress: 0, paddockOpacity: 0, zoomProgress: 0, panX: 0,
-            garageOpacity: 0, pitstopOpacity: 0, sectorProgress: sectorProgress, straightModeProgress: straightModeProgress,
-            controlLineProgress: controlLineProgress, cornerProgress: cornerProgress,
-            speedTrapProgress: speedTrapProgress, overtakeProgress: overtakeProgress,
-            replay: replay, followedDriver: input.duelOrder.isEmpty && lapComparisonZoom != nil ? followedDriverNumber : nil,
-            followCameraStartPoint: nil, followCameraTransitionStart: nil,
-            hitMap: sceneHitMap, focusProgress: focus ? 1 : 0,
-            focusX: Double(focusCenter.x), focusY: Double(focusCenter.y),
-            focusScale: fixedZoom, sceneRect: sceneRect,
-            fitsReplayDrivers: lapComparisonZoom == nil
-        )
-        .accessibilityLabel("Carte des meilleurs tours")
-    }
-
-    func prepareLapComparison(_ input: CircuitLapComparison) async {
-        input.onReady(nil)
-        lapComparisonError = nil
-        lapComparisonSamples = [:]
-        lapComparisonCircuit = nil
-        geographicMapOpacity = 0
-        geographicMap = nil
-        do {
-            let query = CircuitIdentityDescriptor(
-                names: [input.session.location, input.session.circuit_short_name].compactMap { $0 },
-                events: [input.eventTitle], circuitKey: input.session.circuit_key,
-                meetingKey: input.session.meeting_key, year: input.year
-            )
-            func match(in circuits: [FIACircuit]) -> FIACircuit? {
-                let annual = circuits.filter { $0.metadata.year == input.year }
-                return CircuitIdentityResolver.uniqueMatch(query, in: annual) { circuit in
-                    CircuitCalibrationLibrary.identity(for: circuit, year: input.year)
-                }
-            }
-            var selected = match(in: (try? CircuitLoader.loadCollection().circuits) ?? [])
-            if selected == nil {
-                let url = input.archiveURL.appendingPathComponent("v1/fia/resource/\(input.year)/fia_circuits.json")
-                if let (data, response) = try? await URLSession.shared.data(from: url),
-                   (response as? HTTPURLResponse)?.statusCode == 200,
-                   let collection = try? JSONDecoder().decode(FIACircuitCollection.self, from: data) {
-                    selected = match(in: collection.circuits)
-                }
-            }
-            try Task.checkCancellation()
-            guard let circuit = selected else {
-                throw CircuitLocationError.message("Circuit FIA introuvable pour ce Grand Prix. Synchronise les cartes depuis les réglages.")
-            }
-            try installCircuitGeometry(circuit)
-            var path = Path()
-            if let first = trackPoints.first {
-                path.move(to: first)
-                path.addLines(Array(trackPoints.dropFirst()))
-            }
-            lapComparisonBounds = path.boundingRect
-            circuitSessions = [input.session]
-            selectedCircuitSessionKey = input.session.id
-            activeFilters.insert(.controlLine)
-            updateOverlayAnimationTargets(animated: false)
-            withAnimation(.easeInOut(duration: 0.28)) { lapComparisonCircuit = circuit }
-
-            let map = await prepareGeographicBackground(circuit)
-            try Task.checkCancellation()
-            if let map {
-                geographicMap = map
-                let clock = ContinuousClock()
-                let start = clock.now
-                let duration = 0.32
-                // Feed the map renderer explicit opacity values. Its Canvas can
-                // otherwise receive only the final value of the SwiftUI transaction.
-                while geographicMapOpacity < 1 {
-                    try await Task.sleep(for: .milliseconds(16))
-                    let elapsed = start.duration(to: clock.now).components
-                    let fraction = min(1, (Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18) / duration)
-                    geographicMapOpacity = fraction * fraction * (3 - 2 * fraction)
-                }
-            }
-        } catch {
-            if !Task.isCancelled { lapComparisonError = error.localizedDescription }
-        }
-    }
-
-    func prepareComparisonGPS(_ input: CircuitLapComparison, circuit: FIACircuit) async {
-        input.onReady(nil)
-        lapComparisonGPSError = nil
-        lapComparisonSamples = [:]
-        do {
-            let transform = try await comparisonCalibration(input, circuit: circuit)
-            try Task.checkCancellation()
-            guard transform.isUsable else {
-                throw CircuitLocationError.message("Calibration GPS inexploitable.")
-            }
-            let line = circuit.controlLine.position
-            let origin = CGPoint(x: line.x, y: line.y)
-            let matrix = transform.matrix
-            let translation = transform.translation
-            guard let track = CircuitComparisonGPS.Track(points: trackPoints, controlLine: origin) else {
-                throw CircuitLocationError.message("Tracé FIA inexploitable pour le recalage GPS.")
-            }
-            let boundaries = circuit.sectorBoundaries ?? []
-            let sectorEnds: [CGPoint] = ["S1", "S2"].compactMap { sector in
-                guard let marker = boundaries.first(where: { $0.name.uppercased().contains(sector) }) else {
-                    return nil
-                }
-                return CGPoint(x: marker.position.x, y: marker.position.y)
-            }
-            let end = input.laps.map(\.duration).max() ?? 0
-            var samples: [Int: [CircuitLocationSample]] = [:]
-            var clocks: [Int: CircuitComparisonClock] = [:]
-            for lap in input.laps {
-                let calibrated = lap.rawSamples.map { sample in
-                    CircuitLocationSample(time: sample.time,
-                        x: matrix[0][0] * sample.x + matrix[0][1] * sample.y + translation[0],
-                        y: matrix[1][0] * sample.x + matrix[1][1] * sample.y + translation[1])
-                }
-                let aligned = await CircuitComparisonGPS.align(
-                    calibrated, track: track, duration: lap.duration,
-                    speed: lap.speedSamples, sectorTimes: lap.sectors, sectorEnds: sectorEnds
-                )
-                try Task.checkCancellation()
-                guard let aligned, let finish = aligned.samples.last else { continue }
-                var normalized = aligned.samples
-                if end > lap.duration {
-                    for time in stride(from: lap.duration + 1, to: end, by: 1) {
-                        normalized.append(CircuitLocationSample(time: time, x: finish.x, y: finish.y))
-                    }
-                    normalized.append(CircuitLocationSample(time: end, x: finish.x, y: finish.y))
-                }
-                samples[lap.driver] = normalized
-                clocks[lap.driver] = aligned.clock
-            }
-            guard !samples.isEmpty else {
-                throw CircuitLocationError.message("Aucun tour GPS n’a pu être recalé sur le tracé FIA.")
-            }
-            lapComparisonSamples = samples
-            input.onReady(clocks)
-        } catch {
-            if !Task.isCancelled { lapComparisonGPSError = error.localizedDescription }
-        }
-    }
-
-    func comparisonCalibration(_ input: CircuitLapComparison, circuit: FIACircuit) async throws
-        -> CircuitCalibrationRecord.Transform {
-        if circuit.metadata.year == 2026 && !PrototypeArchiveMode.enabled {
-            let points = BSplineEvaluator.sample(spline: circuit.track.spline, samples: 1200)
-                .map { SIMD2<Double>(Double($0.x), Double($0.y)) }
-            if let length = circuit.track.officialLengthMeters ?? (circuit.circuitData?.circuitCentrelineLengthKm).map({ $0 * 1000 }),
-               length.isFinite, length > 0, points.count > 1 {
-                let network = URLSession(configuration: .ephemeral)
-                defer { network.invalidateAndCancel() }
-                do {
-                    return try await PrototypeSessionCalibration.shared.resolve(
-                        session: input.session, target: points, trackLengthMeters: length,
-                        network: network, service: CircuitLocationService(network: network)
-                    )
-                } catch {
-                    try Task.checkCancellation()
-                    // A validated annual transform can still serve a replay of that same geometry.
-                }
-            }
-        }
-        let record = try CircuitCalibrationLibrary.nearest(circuit: circuit, year: input.year,
-                                                            circuitKey: input.session.circuit_key)
-        guard record.year == circuit.metadata.year, let transform = record.transform else {
-            throw CircuitLocationError.message("Calibration GPS indisponible pour ce tracé FIA.")
-        }
-        return transform
-    }
-}
-
-
-nonisolated private enum CircuitComparisonGPS {
-    private static let maximumGap: TimeInterval = 0.8
-
-    struct Track: Sendable {
-        private let points: [CGPoint]
-        private let distances: [Double]
-        let length: Double
-        private var controlDistance: Double
-
-        init?(points source: [CGPoint], controlLine: CGPoint) {
-            guard let first = source.first, source.count > 2 else { return nil }
-            var points = [first]
-            var distances = [0.0]
-            for point in Array(source.dropFirst()) + [first] {
-                guard let previous = points.last else { continue }
-                let step = hypot(Double(point.x - previous.x), Double(point.y - previous.y))
-                guard step.isFinite, step > 0.000001 else { continue }
-                points.append(point)
-                distances.append(distances[distances.count - 1] + step)
-            }
-            guard points.count > 3, let length = distances.last, length > 0 else { return nil }
-            self.points = points
-            self.distances = distances
-            self.length = length
-            self.controlDistance = 0
-            self.controlDistance = project(controlLine, in: 0...length)
-        }
-
-        func point(at offset: Double) -> CGPoint {
-            let wrapped = (offset + controlDistance).truncatingRemainder(dividingBy: length)
-            let distance = wrapped < 0 ? wrapped + length : wrapped
-            let i = segment(at: distance)
-            let fraction = CGFloat((distance - distances[i]) / (distances[i + 1] - distances[i]))
-            let a = points[i], b = points[i + 1]
-            return CGPoint(x: a.x + (b.x - a.x) * fraction, y: a.y + (b.y - a.y) * fraction)
-        }
-
-        func project(_ point: CGPoint, in range: ClosedRange<Double>) -> Double {
-            let lower = range.lowerBound + controlDistance
-            let upper = range.upperBound + controlDistance
-            let firstLap = Int(floor(lower / length))
-            let lastLap = Int(floor(upper / length))
-            var bestDistance = range.lowerBound
-            var bestError = Double.infinity
-            for lap in firstLap...lastLap {
-                let shift = Double(lap) * length
-                let start = max(0, lower - shift)
-                let end = min(length, upper - shift)
-                guard start <= end else { continue }
-                for i in segment(at: start)...segment(at: end) {
-                    let a = points[i], b = points[i + 1]
-                    let dx = Double(b.x - a.x), dy = Double(b.y - a.y)
-                    let x = Double(point.x - a.x), y = Double(point.y - a.y)
-                    let step = distances[i + 1] - distances[i]
-                    let raw = (x * dx + y * dy) / (step * step)
-                    let fraction = min(min(1, (end - distances[i]) / step),
-                                       max(max(0, (start - distances[i]) / step), raw))
-                    let error = hypot(x - fraction * dx, y - fraction * dy)
-                    if error < bestError {
-                        bestError = error
-                        bestDistance = distances[i] + fraction * step + shift - controlDistance
-                    }
-                }
-            }
-            return min(range.upperBound, max(range.lowerBound, bestDistance))
-        }
-
-        private func segment(at distance: Double) -> Int {
-            var low = 0
-            var high = distances.count - 1
-            while high - low > 1 {
-                let mid = (low + high) / 2
-                if distances[mid] <= distance { low = mid } else { high = mid }
-            }
-            return low
-        }
-    }
-
-    private struct Progress {
-        let time: TimeInterval
-        let distance: Double
-    }
-
-    @concurrent static func align(_ samples: [CircuitLocationSample], track: Track, duration: TimeInterval,
-                                  speed: [CircuitComparisonSpeedSample], sectorTimes: [TimeInterval?],
-                                  sectorEnds: [CGPoint]) async -> (samples: [CircuitLocationSample], clock: CircuitComparisonClock)? {
-        let valid = samples.filter { $0.time.isFinite && $0.x.isFinite && $0.y.isFinite }
-        guard valid.count > 2, duration > 0 else { return nil }
-        let radius = track.length * 0.04
-        let vicinity = -radius...radius
-        let nearStart = valid.filter { abs($0.time) <= 1.8 }
-        guard let first = nearStart.first, let last = nearStart.last, first.time < last.time else { return nil }
-        let direction = track.project(point(last), in: vicinity) >= track.project(point(first), in: vicinity) ? 1.0 : -1.0
-        let gpsStart = crossing(valid, near: 0, track: track, direction: direction) ?? 0
-        let gpsFinish = crossing(valid, near: duration, track: track, direction: direction) ?? (gpsStart + duration)
-        let gpsDuration = gpsFinish - gpsStart
-        let rate = abs(gpsDuration - duration) <= 2 && gpsDuration > 0 ? duration / gpsDuration : 1
-
-        let clock = CircuitComparisonClock(gpsStart: gpsStart, rate: rate)
-        var timed: [CircuitLocationSample] = []
-        for sample in valid {
-            let time = clock.replayTime(forGPS: sample.time)
-            guard time > -circuitComparisonLeadIn - 2, time < duration, time != 0,
-                  (timed.last?.time ?? -.infinity) < time else { continue }
-            timed.append(CircuitLocationSample(time: time, x: sample.x, y: sample.y))
-        }
-
-        let start = Progress(time: 0, distance: 0)
-        let finish = Progress(time: duration, distance: track.length)
-        var before: [Progress] = []
-        var previous = start
-        for sample in timed.reversed() where sample.time < 0 {
-            let reach = track.length * max(0.012, (previous.time - sample.time) * 4 / duration)
-            let distance = project(point(sample), on: track, direction: direction,
-                                   in: (previous.distance - reach)...previous.distance)
-            previous = Progress(time: sample.time, distance: distance)
-            before.append(previous)
-        }
-        var lap = [start]
-        previous = start
-        for sample in timed where sample.time > 0 {
-            if Task.isCancelled { return nil }
-            let reach = track.length * max(0.012, (sample.time - previous.time) * 4 / duration)
-            let upper = min(track.length, previous.distance + reach)
-            let distance = project(point(sample), on: track, direction: direction, in: previous.distance...upper)
-            previous = Progress(time: sample.time, distance: distance)
-            lap.append(previous)
-        }
-        // A trace that cannot follow the FIA route should not teleport to the finish.
-        guard lap.count > 2, previous.distance >= track.length * 0.95,
-              duration - previous.time <= 2 else { return nil }
-        lap.append(finish)
-        let preroll = Array(before.reversed())
-        if let driven = speedTrajectory(speed, clock: clock, track: track, direction: direction,
-                                        duration: duration, sectorTimes: sectorTimes, sectorEnds: sectorEnds) {
-            let prefix = driven.first.map { $0.time >= 0 } == true && !preroll.isEmpty
-                ? Array(render(preroll + [start], on: track, direction: direction, finishTime: duration).dropLast())
-                : []
-            return (prefix + driven, clock)
-        }
-        return (render(preroll + lap, on: track, direction: direction, finishTime: duration), clock)
-    }
-
-    private struct SpeedIntegral {
-        let times: [TimeInterval]
-        let speeds: [Double]
-        let distances: [Double]
-
-        init?(_ source: [CircuitComparisonSpeedSample], clock: CircuitComparisonClock) {
-            var times: [TimeInterval] = []
-            var speeds: [Double] = []
-            for sample in source {
-                let time = clock.replayTime(forGPS: sample.time)
-                let speed = sample.kilometresPerHour
-                guard time.isFinite, speed.isFinite, (0...430).contains(speed),
-                      time > (times.last ?? -.infinity) else { continue }
-                times.append(time)
-                speeds.append(speed / 3.6)
-            }
-            guard times.count >= 3 else { return nil }
-
-            var filtered = speeds
-            for i in 1..<(speeds.count - 1) {
-                let span = times[i + 1] - times[i - 1]
-                guard span <= 1 else { continue }
-                let fraction = (times[i] - times[i - 1]) / span
-                let adjacent = speeds[i - 1] + (speeds[i + 1] - speeds[i - 1]) * fraction
-                filtered[i] = (speeds[i] + adjacent) / 2
-            }
-            var distances = [0.0]
-            for i in 1..<times.count {
-                distances.append(distances[i - 1] + (times[i] - times[i - 1]) * (filtered[i - 1] + filtered[i]) / 2)
-            }
-            self.times = times
-            self.speeds = filtered
-            self.distances = distances
-        }
-
-        func covers(from start: TimeInterval, to end: TimeInterval) -> Bool {
-            guard start >= times[0], end <= times[times.count - 1] else { return false }
-            let first = index(at: start)
-            let last = index(at: end)
-            return (first..<last).allSatisfy { times[$0 + 1] - times[$0] <= 0.9 }
-                && (last == times.count - 1 || times[last] == end || times[last + 1] - times[last] <= 0.9)
-        }
-
-        func distance(at time: TimeInterval) -> Double {
-            let i = index(at: time)
-            guard i + 1 < times.count else { return distances[i] }
-            let elapsed = time - times[i]
-            let acceleration = (speeds[i + 1] - speeds[i]) / (times[i + 1] - times[i])
-            return distances[i] + elapsed * (speeds[i] + acceleration * elapsed / 2)
-        }
-
-        private func index(at time: TimeInterval) -> Int {
-            var low = 0
-            var high = times.count
-            while low + 1 < high {
-                let middle = (low + high) / 2
-                if times[middle] <= time { low = middle } else { high = middle }
-            }
-            return low
-        }
-    }
-
-    private static func speedTrajectory(_ speed: [CircuitComparisonSpeedSample], clock: CircuitComparisonClock,
-                                        track: Track, direction: Double, duration: TimeInterval,
-                                        sectorTimes: [TimeInterval?], sectorEnds: [CGPoint])
-        -> [CircuitLocationSample]? {
-        guard let integral = SpeedIntegral(speed, clock: clock),
-              integral.covers(from: 0, to: duration) else { return nil }
-        let startDistance = integral.distance(at: 0)
-        let travelled = integral.distance(at: duration) - startDistance
-        guard travelled > 0 else { return nil }
-        let unitsPerMetre = track.length / travelled
-        let start = Progress(time: 0, distance: 0)
-        let finish = Progress(time: duration, distance: track.length)
-        var anchors = [start, finish]
-
-        let times = sectorTimes.compactMap { $0 }
-        if times.count == 3, times.allSatisfy({ $0.isFinite && $0 > 0 }),
-           abs(times.reduce(0, +) - duration) < 0.5, sectorEnds.count == 2 {
-            let distances = sectorEnds.map { project($0, on: track, direction: direction, in: 0...track.length) }
-            let secondTime = times[0] + times[1]
-            if distances[0] > 0, distances[1] > distances[0], distances[1] < track.length, secondTime < duration {
-                let candidate = [start, Progress(time: times[0], distance: distances[0]),
-                                 Progress(time: secondTime, distance: distances[1]), finish]
-                // Reject inconsistent sector markers rather than introducing a jump.
-                if zip(candidate, candidate.dropFirst()).allSatisfy({ a, b in
-                    let integrated = (integral.distance(at: b.time) - integral.distance(at: a.time)) * unitsPerMetre
-                    return integrated > 0 && abs((b.distance - a.distance) / integrated - 1) <= 0.25
-                }) {
-                    anchors = candidate
-                }
-            }
-        }
-
-        func location(time: TimeInterval, distance: Double) -> CircuitLocationSample {
-            let point = track.point(at: direction * distance)
-            return CircuitLocationSample(time: time, x: Double(point.x), y: Double(point.y))
-        }
-
-        var result: [CircuitLocationSample] = []
-        if integral.covers(from: -circuitComparisonLeadIn, to: 0) {
-            let count = Int(circuitComparisonLeadIn * 60)
-            for i in 0..<count {
-                let time = -circuitComparisonLeadIn + Double(i) / 60
-                result.append(location(time: time, distance: (integral.distance(at: time) - startDistance) * unitsPerMetre))
-            }
-        }
-        for (a, b) in zip(anchors, anchors.dropFirst()) {
-            if Task.isCancelled { return nil }
-            let base = integral.distance(at: a.time)
-            let span = integral.distance(at: b.time) - base
-            let correction = b.distance - a.distance - span * unitsPerMetre
-            let count = max(1, Int(ceil((b.time - a.time) * 60)))
-            for i in 0..<count {
-                let time = a.time + Double(i) / Double(count) * (b.time - a.time)
-                let distance = integral.distance(at: time) - base
-                let fraction = min(1, max(0, distance / span))
-                // Match the timing marks while preserving a continuous speed at them.
-                let weight = fraction * fraction * (3 - 2 * fraction)
-                result.append(location(time: time, distance: a.distance + distance * unitsPerMetre + correction * weight))
-            }
-        }
-        result.append(location(time: duration, distance: track.length))
-        return result
-    }
-
-    private static func point(_ sample: CircuitLocationSample) -> CGPoint {
-        CGPoint(x: sample.x, y: sample.y)
-    }
-
-    private static func project(_ point: CGPoint, on track: Track, direction: Double,
-                                in range: ClosedRange<Double>) -> Double {
-        if direction > 0 { return track.project(point, in: range) }
-        return -track.project(point, in: (-range.upperBound)...(-range.lowerBound))
-    }
-
-    private static func crossing(_ samples: [CircuitLocationSample], near target: TimeInterval,
-                                 track: Track, direction: Double) -> TimeInterval? {
-        let radius = track.length * 0.035
-        let around = samples.filter { abs($0.time - target) <= 1.8 }.map {
-            Progress(time: $0.time, distance: project(point($0), on: track, direction: direction, in: -radius...radius))
-        }
-        var best: TimeInterval?
-        for (a, b) in zip(around, around.dropFirst()) {
-            guard a.distance <= 0, b.distance >= 0, b.distance > a.distance,
-                  b.time > a.time, b.time - a.time <= maximumGap else { continue }
-            let time = a.time + (b.time - a.time) * (-a.distance / (b.distance - a.distance))
-            if abs(time - target) < (best.map { abs($0 - target) } ?? .infinity) { best = time }
-        }
-        return best
-    }
-
-    private static func render(_ source: [Progress], on track: Track, direction: Double,
-                               finishTime: TimeInterval) -> [CircuitLocationSample] {
-        // Smooth distance along the track, then keep it nondecreasing.
-        var filtered: [Progress] = []
-        for i in source.indices {
-            let sample = source[i]
-            var radius = 0
-            while radius < 5, i - radius > 0, i + radius + 1 < source.count,
-                  source[i - radius].time - source[i - radius - 1].time <= maximumGap,
-                  source[i + radius + 1].time - source[i + radius].time <= maximumGap {
-                radius += 1
-            }
-            let window = source[(i - radius)...(i + radius)]
-            let mean = window.reduce(0.0) { $0 + $1.distance } / Double(window.count)
-            let weight = min(1, min(abs(sample.time), abs(sample.time - finishTime)) / 0.65)
-            let limit = sample.time < 0 ? 0 : track.length
-            let distance = min(limit, max(filtered.last?.distance ?? -.infinity,
-                                          sample.distance + (mean - sample.distance) * weight))
-            filtered.append(Progress(time: sample.time, distance: distance))
-        }
-
-        func location(time: TimeInterval, distance: Double) -> CircuitLocationSample {
-            let point = track.point(at: direction * distance)
-            return CircuitLocationSample(time: time, x: Double(point.x), y: Double(point.y))
-        }
-        var result: [CircuitLocationSample] = []
-        for i in 0..<(filtered.count - 1) {
-            let a = filtered[i], b = filtered[i + 1]
-            result.append(location(time: a.time, distance: a.distance))
-            let gap = b.time - a.time
-            // The renderer must not bridge a gap using a long chord across the track.
-            guard gap > 0, gap <= 2 else { continue }
-            let slope = (b.distance - a.distance) / gap
-            let before = i > 0 ? filtered[i - 1] : nil
-            let after = i + 2 < filtered.count ? filtered[i + 2] : nil
-            let firstSlope = tangent(before, a, b, fallback: slope)
-            let lastSlope = tangent(a, b, after, fallback: slope)
-            let steps = Int(ceil(gap * 60))
-            for index in 1..<steps {
-                let t = Double(index) / Double(steps)
-                let squared = t * t, cubed = squared * t
-                let distance = (2 * cubed - 3 * squared + 1) * a.distance
-                    + (cubed - 2 * squared + t) * gap * firstSlope
-                    + (-2 * cubed + 3 * squared) * b.distance
-                    + (cubed - squared) * gap * lastSlope
-                result.append(location(time: a.time + t * gap,
-                                       distance: min(b.distance, max(a.distance, distance))))
-            }
-        }
-        if let last = filtered.last { result.append(location(time: last.time, distance: last.distance)) }
-        return result
-    }
-
-    private static func tangent(_ before: Progress?, _ point: Progress, _ after: Progress?,
-                                fallback: Double) -> Double {
-        guard let before, let after else { return fallback }
-        let previousGap = point.time - before.time, nextGap = after.time - point.time
-        guard previousGap > 0, nextGap > 0, previousGap <= maximumGap, nextGap <= maximumGap else {
-            return fallback
-        }
-        let left = (point.distance - before.distance) / previousGap
-        let right = (after.distance - point.distance) / nextGap
-        guard left > 0, right > 0 else { return 0 }
-        let firstWeight = 2 * nextGap + previousGap
-        let secondWeight = nextGap + 2 * previousGap
-        return (firstWeight + secondWeight) / (firstWeight / left + secondWeight / right)
-    }
 }

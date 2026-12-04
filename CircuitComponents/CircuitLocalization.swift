@@ -9,7 +9,8 @@ nonisolated enum CircuitL10n {
         UserDefaults.standard.string(forKey: "appLanguage") ?? "system"
     }
     static func locale(language: String) -> Locale {
-        language.isEmpty || language == "system" ? .current : Locale(identifier: language)
+        Locale(languageCode: Locale.Language(identifier: language.isEmpty || language == "system"
+            ? (Locale.preferredLanguages.first ?? "en") : language).languageCode)
     }
     static var currentLocale: Locale { locale(language: language) }
 
@@ -135,9 +136,19 @@ nonisolated enum CircuitL10n {
         "Starting grid: invalid car model.",
 
         "Close", "Lighting time", "Automatic time", "Custom time", "Lighting time (UTC)", "Solar noon", "Changes the lighting only. Replay time is unchanged. Times are UTC.",
-        "Realistic sunlight", "Enabled", "Disabled", "Solar coordinates unavailable. Standard lighting is kept.",
+        "Realistic sunlight", "Buildings hide the track", "Enabled", "Disabled", "Solar coordinates unavailable. Standard lighting is kept.",
         "Downloading…", "Preparing…",
         "Downloaded data",
+        "Language and units",
+        "Storage",
+        "Low animation",
+        "Circuit maps",
+        "Race data",
+        "Temporary data",
+        "Turns off animations across the app.",
+        "Time zone",
+        "Automatic",
+        "Times shown in the app follow this choice. Automatic uses the device time zone.",
         "JSON data",
         "2D maps",
         "3D maps",
@@ -213,7 +224,7 @@ nonisolated enum CircuitL10n {
         "App RAM: %.1f MB · %.1f %% of device",
         "App RAM: unavailable",
         "App RAM: —",
-        "Archives unavailable; OpenF1 fallback disabled: %@",
+        "Server unavailable: %@",
         "BEHIND",
         "BRAKE",
         "Back one minute",
@@ -325,6 +336,7 @@ nonisolated enum CircuitL10n {
         "Leaving The Track And Gaining An Advantage",
         "Length",
         "Loading",
+        "Live connection lost",
         "Loading car positions",
         "Loading circuit",
         "Loading sessions",
@@ -346,7 +358,7 @@ nonisolated enum CircuitL10n {
         "Multiple circuits match the requested calibration.",
         "N/A",
         "Name",
-        "No OpenF1 positions available for this session.",
+        "No positions available for this session.",
         "No action",
         "No active penalty",
         "No active racing incident.",
@@ -419,7 +431,7 @@ nonisolated enum CircuitL10n {
         "Reported",
         "Reprimand",
         "Retry",
-        "Retry OpenF1 positions",
+        "Retry positions",
         "Return to live",
         "Return to the timeline",
         "Russian",
@@ -433,6 +445,7 @@ nonisolated enum CircuitL10n {
         "Session standings",
         "Set %@",
         "Set %lld",
+        "Set as live time",
         "Settings",
         "Shared result",
         "Show circuit controls",
@@ -448,7 +461,7 @@ nonisolated enum CircuitL10n {
         "Stint %lld",
         "Straight Mode",
         "Street",
-        "Switching this session entirely to local OpenF1.",
+        "Reloading this session from the server.",
         "System language",
         "THROTTLE",
         "Tap to close telemetry",

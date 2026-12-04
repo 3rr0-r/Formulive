@@ -67,13 +67,10 @@ nonisolated struct CircuitSessionPrecipitation: Decodable, Sendable {
         return last.amount
     }
     func ingest(_ rows: [CircuitSessionWeatherWire]) {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let whole = ISO8601DateFormatter()
         var samples: [Date: CircuitWeatherObservation] = [:]
         var marks: [String: CircuitWeatherBoundary] = [:]
         for row in rows {
-            guard let date = fractional.date(from: row.date) ?? whole.date(from: row.date) else { continue }
+            guard let date = AppISO8601.parse(row.date) else { continue }
             if row.kind == "marker", let label = row.label {
                 let mark = CircuitWeatherBoundary(date: date, label: label)
                 marks[mark.id] = mark
@@ -101,7 +98,7 @@ extension CircuitView {
     func runSessionPrecipitationFeed() async {
         let identity = "\(selectedCircuitSessionKey ?? -1)|\(String(describing: playbackRequestScope?.id))"
         sessionWeather.configure(identity)
-        guard isCircuitPageVisible, scenePhase == .active, !isCircuitTransitioning,
+        guard isCircuitPageVisible, scenePhase != .background, !isCircuitTransitioning,
               let session = selectedCircuitSession, let scope = playbackRequestScope,
               let circuit = displayedCircuit ?? selectedCircuit, let start = session.startDate else { return }
         let formatter = DateFormatter()
@@ -127,7 +124,7 @@ extension CircuitView {
                 if !selectedSessionIsLive && !result.stale { return }
             } catch {
                 if Task.isCancelled { return }
-                if CIRCUIT_DEBUG_PERFORMANCE_LOGS { print("[CircuitRain] session=\(session.id): \(error)") }
+                if CIRCUIT_DEBUG_PERFORMANCE_LOGS { appLog("[CircuitRain] session=\(session.id): \(error)") }
             }
             do { try await Task.sleep(for: .seconds(60)) } catch { return }
         }
@@ -136,11 +133,16 @@ extension CircuitView {
     func runSessionWeatherFeed() async {
         let identity = "\(selectedCircuitSessionKey ?? -1)|\(String(describing: playbackRequestScope?.id))"
         sessionWeather.configure(identity)
-        guard isCircuitPageVisible, scenePhase == .active, !isCircuitTransitioning,
-              let session = selectedCircuitSession, let scope = playbackRequestScope else { return }
+        guard isCircuitPageVisible, scenePhase != .background, !isCircuitTransitioning,
+              let session = selectedCircuitSession, let scope = playbackRequestScope,
+              liveStatus?.session != session.id else { return } // en direct : alimenté par le flux
+        // Session non live : la relance ne concerne que les échecs ou un
+        // serveur sans données. Repli exponentiel 5 s → 60 s au lieu d'un
+        // martèlement fixe toutes les 5 s. Une réponse exploitable le remet à 5 s.
+        var retryDelay: Double = 5
         while !Task.isCancelled {
             do {
-                let url = try CircuitLocalURL.make(base: CircuitOpenF1Config.baseURL, endpoint: "weather",
+                let url = try CircuitLocalURL.make(base: CircuitLiveTimingConfig.baseURL, endpoint: "weather",
                     filters: [URLQueryItem(name: "session_key", value: String(session.id))])
                 let rows = try await CircuitLocalHTTP.shared.archivePitDetails([CircuitSessionWeatherWire].self,
                     url: url, network: scope.network)
@@ -148,14 +150,16 @@ extension CircuitView {
                 guard selectedCircuitSessionKey == session.id, playbackRequestScope?.id == scope.id else { return }
                 if let rows {
                     sessionWeather.ingest(rows)
+                    retryDelay = 5
                     if !selectedSessionIsLive { return }
                 } else if sessionWeather.observations.isEmpty { sessionWeather.unavailable = true }
             } catch {
                 if Task.isCancelled { return }
                 if sessionWeather.observations.isEmpty { sessionWeather.unavailable = true }
-                if CIRCUIT_DEBUG_PERFORMANCE_LOGS { print("[CircuitWeather] session=\(session.id): \(error)") }
+                if CIRCUIT_DEBUG_PERFORMANCE_LOGS { appLog("[CircuitWeather] session=\(session.id): \(error)") }
             }
-            do { try await Task.sleep(for: .seconds(selectedSessionIsLive ? 10 : 5)) } catch { return }
+            do { try await Task.sleep(for: .seconds(selectedSessionIsLive ? 10 : retryDelay)) } catch { return }
+            retryDelay = min(retryDelay * 2, 60)
         }
     }
 
@@ -459,7 +463,7 @@ private struct CircuitSessionWeatherCharts: View {
                     })
                 .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) {
                     AxisGridLine().foregroundStyle(.white.opacity(0.08))
-                    AxisValueLabel(format: .dateTime.hour().minute())
+                    AxisValueLabel(format: AppTimeZone.dateTime.hour().minute())
                 } }
                 .frame(height: binary ? 90 : 155)
                 .accessibilityLabel(title)

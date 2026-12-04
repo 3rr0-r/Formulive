@@ -67,6 +67,9 @@ nonisolated struct CircuitSessionOption: Decodable, Identifiable, Sendable {
 
     var id: Int { session_key }
 
+    /// Race or sprint: sessions with a start grid, positions and gaps.
+    var isRace: Bool { ["race", "sprint"].contains(session_name.lowercased()) }
+
     var title: String {
         switch session_name.lowercased() {
         case "practice 1": return "FP1"
@@ -82,10 +85,8 @@ nonisolated struct CircuitSessionOption: Decodable, Identifiable, Sendable {
 
     static func parseDate(_ value: String?) -> Date? {
         guard let value else { return nil }
-        return dateParser.parse(value)
+        return AppISO8601.parse(value)
     }
-
-    private static let dateParser = CircuitSessionDateParser()
 
     var startDate: Date? { Self.parseDate(date_start) }
     var endDate: Date? { Self.parseDate(date_end) }
@@ -104,46 +105,6 @@ nonisolated struct CircuitSessionOption: Decodable, Identifiable, Sendable {
         return date >= start && date < end
     }
 }
-
-/// UI and feed decoding share this parser. All formatter/cache access is locked;
-/// neither formatter changes its options after initialization. Cache misses use
-/// the same fractional-then-whole-second fallback as the original parser.
-private nonisolated final class CircuitSessionDateParser: @unchecked Sendable {
-    private struct Parsed { let date: Date? }
-    private let lock = NSLock()
-    private let fractional = ISO8601DateFormatter()
-    private let wholeSeconds = ISO8601DateFormatter()
-    private let capacity = 4096
-    private var cache: [String: Parsed] = [:]
-    private var insertionOrder: [String] = []
-    private var nextEviction = 0
-
-    init() {
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        wholeSeconds.formatOptions = [.withInternetDateTime]
-        cache.reserveCapacity(capacity)
-        insertionOrder.reserveCapacity(capacity)
-    }
-
-    func parse(_ value: String) -> Date? {
-        lock.lock()
-        defer { lock.unlock() }
-        if let parsed = cache[value] { return parsed.date }
-        let span = CircuitPerformanceDiagnostics.shared.begin("SessionDateParse")
-        let date = fractional.date(from: value) ?? wholeSeconds.date(from: value)
-        CircuitPerformanceDiagnostics.shared.end(span)
-        if insertionOrder.count < capacity {
-            insertionOrder.append(value)
-        } else {
-            cache.removeValue(forKey: insertionOrder[nextEviction])
-            insertionOrder[nextEviction] = value
-            nextEviction = (nextEviction + 1) % capacity
-        }
-        cache[value] = Parsed(date: date)
-        return date
-    }
-}
-
 
 nonisolated struct CircuitReplayDriver: Decodable, Identifiable, Sendable {
     let driver_number: Int
@@ -497,7 +458,7 @@ struct CircuitHalftoneBackground: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var origin = Date()
 
-    private var animates: Bool { isVisible && scenePhase == .active && !reduceMotion && CIRCUIT_HALFTONE_SPEED > 0 }
+    private var animates: Bool { isVisible && scenePhase != .background && !reduceMotion && CIRCUIT_HALFTONE_SPEED > 0 }
 
     var body: some View {
         Group {

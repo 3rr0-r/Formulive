@@ -15,7 +15,7 @@ nonisolated enum CircuitLoadDomain: Hashable, Sendable {
     }
     static func scopes(_ url: URL?) -> Set<Self> {
         guard let url else { return [.general] }
-        let path = url.path
+        let path = AppServerConfig.servicePath(of: url)
         if path.contains("/app/") { return [.general] }
         if path.contains("/fia/") { return [.map] }
         if path.contains("/maps/") {

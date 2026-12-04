@@ -5,10 +5,13 @@ import os
 
 @MainActor
 enum CircuitFramePolicy {
-    static var target: Double {
-        min(max(1, CIRCUIT_TARGET_FPS), Double(UIScreen.main.maximumFramesPerSecond))
+    /// Rate the app asks for. The system clamps it to what the display can deliver.
+    static var requestedRate: Double { max(1, CIRCUIT_TARGET_FPS) }
+    /// Rate reachable on a given screen (use the screen of the scene being drawn).
+    static func target(for screen: UIScreen) -> Double {
+        min(requestedRate, Double(screen.maximumFramesPerSecond))
     }
-    static var animationInterval: Double { 1 / target }
+    static var animationInterval: Double { 1 / requestedRate }
 }
 
 /// Bounded measurements shared by main-thread drawing and background services.

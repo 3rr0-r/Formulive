@@ -51,7 +51,7 @@ private nonisolated final class CircuitDecisionRegexes: @unchecked Sendable {
             #"\bLAP TIME\s+(\d+:\d{2}(?:\.\d+)?)"#,
             #"\b(\d+)\s*(?:SECOND|SECONDS|SEC|SECS)\s+(?:TIME\s+)?PENALTY\b"#
         ]
-        values = Dictionary(uniqueKeysWithValues: patterns.compactMap { pattern in
+        values = Dictionary(lastWins: patterns.compactMap { pattern in
             (try? NSRegularExpression(pattern: pattern)).map { (pattern, $0) }
         })
     }

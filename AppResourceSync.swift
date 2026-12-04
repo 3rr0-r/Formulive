@@ -93,7 +93,7 @@ actor AppResourceSync {
 
     private func fetch() async -> AppSyncResult {
         let token = AppDownloadCommit.shared.token
-        let config = URLSessionConfiguration.ephemeral
+        let config = URLSessionConfiguration.serverEphemeral
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 120
         let session = URLSession(configuration: config)
@@ -161,7 +161,7 @@ actor AppResourceSync {
             return AppSyncResult(changed: false, message: "Vérification annulée.")
         } catch { failures.append(error.localizedDescription) }
         return AppSyncResult(changed: changed, message: failures.isEmpty
-            ? "Données à jour. Dernière vérification : " + Date().formatted(date: .omitted, time: .shortened)
+            ? "Données à jour. Dernière vérification : " + Date().formatted(AppTimeZone.dateTime.hour().minute())
             : "Copies locales conservées. " + failures.joined(separator: " ; "))
     }
 

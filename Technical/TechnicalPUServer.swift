@@ -189,7 +189,7 @@ actor TechnicalPUServer {
     }
 
     func events(base: String, year: Int) async throws -> [TechnicalPUTimelineEvent] {
-        let config = URLSessionConfiguration.ephemeral
+        let config = URLSessionConfiguration.serverEphemeral
         config.timeoutIntervalForRequest = 8
         config.timeoutIntervalForResource = 20
         let session = URLSession(configuration: config)
@@ -207,7 +207,7 @@ actor TechnicalPUServer {
         do {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: target, options: .atomic)
-        } catch { print("Technical PU calendar cache: \(error.localizedDescription)") }
+        } catch { appLog("Technical PU calendar cache: \(error.localizedDescription)") }
         return events
     }
 
@@ -230,7 +230,7 @@ actor TechnicalPUServer {
     }
 
     func fetch(base: String, year: Int, eventID: String, override: String?) async throws -> Data {
-        let config = URLSessionConfiguration.ephemeral
+        let config = URLSessionConfiguration.serverEphemeral
         config.timeoutIntervalForRequest = 8
         config.timeoutIntervalForResource = 20
         let session = URLSession(configuration: config)
@@ -267,7 +267,7 @@ actor TechnicalPUServer {
             try JSONEncoder().encode(saved).write(to: target, options: .atomic)
         } catch {
             // A disk-cache failure must not discard valid freshly downloaded data.
-            print("Technical PU cache: \(error.localizedDescription)")
+            appLog("Technical PU cache: \(error.localizedDescription)")
         }
         return data
     }

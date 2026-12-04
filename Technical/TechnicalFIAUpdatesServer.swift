@@ -152,7 +152,7 @@ actor TechnicalFIAUpdatesServer {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         if let etag = cached?.etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-        let config = URLSessionConfiguration.ephemeral
+        let config = URLSessionConfiguration.serverEphemeral
         config.timeoutIntervalForRequest = 8; config.timeoutIntervalForResource = 20
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
@@ -168,7 +168,7 @@ actor TechnicalFIAUpdatesServer {
         do {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(TechnicalFIAUpdatesCache(etag: response.value(forHTTPHeaderField: "ETag"), data: data)).write(to: target, options: .atomic)
-        } catch { print("Technical FIA updates cache: \(error.localizedDescription)") }
+        } catch { appLog("Technical FIA updates cache: \(error.localizedDescription)") }
         return data
     }
 }
@@ -267,7 +267,7 @@ actor TechnicalFIAUpdatesServer {
         if loadedKey != key, let data = await TechnicalFIAUpdatesServer.shared.cached(base: base, year: year, circuit: circuit),
            !Task.isCancelled, token == requestToken, isCurrent() {
             do { try adopt(data, year: year, circuit: circuit); loadedKey = key; lastSuccess = nil }
-            catch { print("Technical FIA cached declaration: \(error.localizedDescription)") }
+            catch { appLog("Technical FIA cached declaration: \(error.localizedDescription)") }
         }
         do {
             let data = try await TechnicalFIAUpdatesServer.shared.fetch(base: base, year: year, circuit: circuit)
@@ -284,7 +284,7 @@ actor TechnicalFIAUpdatesServer {
             self.error = available
                 ? TechnicalL10n.string("Keeping the last valid FIA data. ") + error.localizedDescription
                 : error.localizedDescription
-            print("Technical FIA updates: \(error.localizedDescription)")
+            appLog("Technical FIA updates: \(error.localizedDescription)")
         }
     }
 }

@@ -20,6 +20,26 @@ nonisolated struct CircuitPitDetailWire: Decodable, Sendable, Equatable {
     let event_date: String?
 }
 
+extension CircuitPitDetailWire {
+    /// Le direct n'envoie pas les états entrée / sortie des stands : on les déduit de la table `pit`
+    /// (date = entrée, durée = temps passé dans la voie). Sans durée, la voiture n'y est que si l'entrée est récente.
+    nonisolated static func liveStatus(from pits: [CircuitPitWire], edge: Date) -> [CircuitPitDetailWire] {
+        func status(_ row: CircuitPitWire, _ date: String, inPit: Bool) -> CircuitPitDetailWire {
+            .init(driver_number: row.driver_number, date: date, kind: "status", retired: nil, speed: nil,
+                  compound: nil, tyre_age: nil, stint_number: nil, is_new: nil, in_pit: inPit, initial: false,
+                  lap_number: row.lap_number, stop_duration: nil, lane_duration: nil, event_date: nil)
+        }
+        return pits.flatMap { row -> [CircuitPitDetailWire] in
+            guard let entry = AppISO8601.parse(row.date) else { return [] }
+            guard let lane = row.lane_duration ?? row.pit_duration, lane > 0, lane.isFinite else {
+                return edge.timeIntervalSince(entry) <= 120 ? [status(row, row.date, inPit: true)] : []
+            }
+            let exit = Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(entry.addingTimeInterval(lane))
+            return [status(row, row.date, inPit: true), status(row, exit, inPit: false)]
+        }
+    }
+}
+
 nonisolated struct CircuitPitVisit: Identifiable {
     struct Report {
         let available: Double
@@ -77,12 +97,7 @@ final class CircuitPitDetailsStore: ObservableObject {
     func ingest(_ rows: [CircuitPitDetailWire]) {
         guard rows != lastRows else { return }
         lastRows = rows
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let whole = ISO8601DateFormatter()
-        func time(_ text: String) -> Double? {
-            (fractional.date(from: text) ?? whole.date(from: text))?.timeIntervalSince1970
-        }
+        func time(_ text: String) -> Double? { AppISO8601.parse(text)?.timeIntervalSince1970 }
         let events = rows.compactMap { row -> (CircuitPitDetailWire, Double)? in
             time(row.date).map { (row, $0) }
         }.sorted { $0.1 < $1.1 }
@@ -216,7 +231,9 @@ final class CircuitPitDetailsStore: ObservableObject {
                 lastZero = row.time
             } else if let began = start, let end = lastZero {
                 let duration = max(0, end - began)
-                if duration >= (longest ?? -1) { longest = duration; finished = true }
+                // Un seul échantillon à l'arrêt (flux direct, ~2 s) ne mesure rien : pas de « 0,0 s ».
+                if duration > 0, duration >= (longest ?? -1) { longest = duration }
+                finished = true
                 start = nil; lastZero = nil
             }
         }
@@ -433,16 +450,17 @@ struct CircuitPitLaneContent: View {
 
 extension CircuitView {
     var pitDetailsFeedID: String {
-        "\(selectedCircuitSessionKey ?? -1)|\(String(describing: playbackRequestScope?.id))|\(isCircuitPageVisible)|\(scenePhase)|\(isCircuitTransitioning)"
+        "\(selectedCircuitSessionKey ?? -1)|\(String(describing: playbackRequestScope?.id))|\(isCircuitPageVisible)|\(scenePhase)|\(isCircuitTransitioning)|\(liveStatus?.session ?? -1)"
     }
     func runPitDetailsFeed() async {
         let identity = "\(selectedCircuitSessionKey ?? -1)|\(String(describing: playbackRequestScope?.id))"
         pitDetails.configure(identity)
-        guard isCircuitPageVisible, scenePhase == .active, !isCircuitTransitioning,
-              let session = selectedCircuitSession, let scope = playbackRequestScope else { return }
+        guard isCircuitPageVisible, scenePhase != .background, !isCircuitTransitioning,
+              let session = selectedCircuitSession, let scope = playbackRequestScope,
+              liveStatus?.session != session.id else { return } // en direct : alimenté par le flux
         while !Task.isCancelled {
             do {
-                let url = try CircuitLocalURL.make(base: CircuitOpenF1Config.baseURL, endpoint: "pit_detail",
+                let url = try CircuitLocalURL.make(base: CircuitLiveTimingConfig.baseURL, endpoint: "pit_detail",
                     filters: [URLQueryItem(name: "session_key", value: String(session.id))])
                 let rows = try await CircuitLocalHTTP.shared.archivePitDetails([CircuitPitDetailWire].self,
                     url: url, network: scope.network)
@@ -459,20 +477,21 @@ extension CircuitView {
                 if Task.isCancelled { return }
                 pitDetails.invalidate()
                 pitDetails.message = "Pit lane data unavailable."
-                if CIRCUIT_DEBUG_PERFORMANCE_LOGS { print("[CircuitPit] session=\(session.id) \(error)") }
+                if CIRCUIT_DEBUG_PERFORMANCE_LOGS { appLog("[CircuitPit] session=\(session.id) \(error)") }
             }
             do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
         }
     }
     var pitTelemetryFeedID: String { pitDetailsFeedID + "|\(isPitLanePresented)" }
     func runPitTelemetryFeed() async {
-        guard isPitLanePresented, isCircuitPageVisible, scenePhase == .active,
+        guard isPitLanePresented, isCircuitPageVisible, scenePhase != .background,
               let session = selectedCircuitSession, let scope = playbackRequestScope else { return }
         let service = CircuitFollowTimingService(network: scope.network)
         var loaded: Set<String> = []
         var attempts: [Int: Date] = [:]
         while !Task.isCancelled {
-            if let cursor = visiblePlaybackDate(at: Date()) {
+            // Au bord du direct le flux porte déjà la télémétrie ; seules les minutes revues sont demandées.
+            if !(isLiveFeedActive && followsSessionLive), let cursor = visiblePlaybackDate(at: Date()) {
                 let time = cursor.timeIntervalSince1970
                 let minute = Int(floor(time / 60))
                 let nearLive = selectedSessionIsLive && abs(Date().timeIntervalSince(cursor)) < 90
@@ -488,14 +507,14 @@ extension CircuitView {
                         let start = Date(timeIntervalSince1970: Double(minute - 1) * 60)
                         let end = min(Date(), Date(timeIntervalSince1970: Double(minute + 2) * 60))
                         let rows = try await service.telemetry(session: session.id, driver: driver,
-                            after: start, before: end, baseURL: CircuitOpenF1Config.baseURL, token: nil)
+                            after: start, before: end, baseURL: CircuitLiveTimingConfig.baseURL)
                         try Task.checkCancellation()
                         guard selectedCircuitSessionKey == session.id, playbackRequestScope?.id == scope.id else { return }
                         mergeTimingTelemetry(rows)
                         if !rows.isEmpty { loaded.insert(key) }
                     } catch {
                         if Task.isCancelled { return }
-                        if CIRCUIT_DEBUG_PERFORMANCE_LOGS { print("[CircuitPit] telemetry pilote=\(driver): \(error)") }
+                        if CIRCUIT_DEBUG_PERFORMANCE_LOGS { appLog("[CircuitPit] telemetry pilote=\(driver): \(error)") }
                     }
                 }
             }

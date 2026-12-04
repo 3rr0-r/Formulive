@@ -361,7 +361,7 @@ nonisolated enum TechnicalOBJLoader {
             label.textAlignment = .center; label.numberOfLines = 0
             label.text = "Rendu 3D : \(error.localizedDescription)"
             renderErrorLabel = label; addSubview(label)
-            print("[TechnicalRenderer] initialization failed: \(error.localizedDescription)")
+            appLog("[TechnicalRenderer] initialization failed: \(error.localizedDescription)")
         }
     }
     func setPowerUnitInventory(_ inventory: TechnicalPUInventoryState?) {
@@ -779,7 +779,7 @@ nonisolated enum TechnicalOBJLoader {
             // L'introduction possède la rotation jusqu'à la fin des deux tours.
             if entranceIsRunning { return }
             if let inventory = powerUnitInventory, inventory.isVisible {
-                if view.window != nil, UIApplication.shared.applicationState == .active {
+                if view.window != nil, UIApplication.shared.applicationState != .background {
                     inventory.advanceRotation(elapsed)
                     view.requestRender()
                 }
@@ -791,7 +791,7 @@ nonisolated enum TechnicalOBJLoader {
             } ?? false
             guard !view.hasActiveTouches, !gestureInProgress,
                   view.window != nil,
-                  UIApplication.shared.applicationState == .active else {
+                  UIApplication.shared.applicationState != .background else {
                 registerInteraction()
                 return
             }

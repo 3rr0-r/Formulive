@@ -5,82 +5,10 @@ import UIKit
 import CryptoKit
 
 extension CircuitView {
-    @MainActor
-    func fetchWithRetry<T>(
-        _ operation: @escaping () async throws -> T,
-        maxAttempts: Int = 6
-    ) async throws -> T {
-        var lastError: Error?
-
-        for attempt in 1...maxAttempts {
-            do {
-                return try await operation()
-            } catch {
-                lastError = error
-                guard attempt < maxAttempts else { break }
-
-                do {
-                    try await Task.sleep(nanoseconds: 500_000_000)
-                } catch {
-                    throw CancellationError()
-                }
-            }
-        }
-
-        throw lastError ?? URLError(.unknown)
-    }
 
     var replayDriverColourIdentity: String {
         replayDrivers.map { "\($0.driver_number):\($0.team_name ?? ""):\($0.team_colour ?? "")" }
             .joined(separator: "|")
-    }
-
-    @MainActor
-    func updateTeamColoursFromReplay() {
-        var colours: [String: String] = [:]
-        for driver in replayDrivers {
-            let team = TeamNameHelper.normalized(driver.team_name ?? "")
-            let colour = (driver.team_colour ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !team.isEmpty && !colour.isEmpty { colours[team] = colour }
-        }
-        teamColoursHex = colours
-    }
-
-    @MainActor
-    func loadTeamColours(
-        preferredSessionKey: Int?
-    ) async {
-        func fetchDrivers(sessionKey: String) async throws -> [CircuitReplayDriver] {
-            try await fetchCircuitSessionOptions([CircuitReplayDriver].self, endpoint: "drivers",
-                filters: ["session_key": sessionKey])
-        }
-
-        var colourMap: [String: String] = [:]
-
-        if let preferredSessionKey {
-            do {
-                let drivers = try await fetchDrivers(
-                    sessionKey: "\(preferredSessionKey)"
-                )
-
-                for driver in drivers {
-                    let team = TeamNameHelper.normalized(driver.team_name ?? "")
-                    let colour = (driver.team_colour ?? "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                    guard !team.isEmpty, !colour.isEmpty else { continue }
-                    colourMap[team] = colour
-                }
-
-            } catch is CancellationError {
-                return
-            } catch {
-                print("⚠️ CircuitView selected drivers: \(error)")
-            }
-        }
-
-        guard !Task.isCancelled else { return }
-        teamColoursHex = colourMap
     }
 
     // ========================================================
@@ -197,10 +125,11 @@ extension CircuitView {
             label: String,
             position: TrackPosition
         ) -> MarkerOverlayGeometry {
-            let source = CGPoint(
+            // Les données donnent l'emplacement du libellé ; le repère réel est le point de piste le plus proche.
+            let source = sampler.nearestPoint(to: CGPoint(
                 x: CGFloat(position.x),
                 y: CGFloat(position.y)
-            )
+            ))
 
             return MarkerOverlayGeometry(
                 id: id,
@@ -405,4 +334,35 @@ extension CircuitView {
     /// Replaces the scene geometry without starting any visual animation.
     /// The caller decides whether this is the normal startup animation or the
     /// dedicated 2.8-second user-initiated circuit transition.
+
+    func upperHalfCircuitRect(in size: CGSize) -> CGRect {
+        let top: CGFloat = circuitCommandsAreVisible ? min(76, size.height * 0.2) : 12
+        let right: CGFloat = circuitCommandsAreVisible && selectedCircuitSession != nil ? 68 : 0
+        return CGRect(
+            x: 0, y: top,
+            width: max(size.width - right, 80),
+            height: max(size.height * 0.5 - top - 16, 1)
+        )
+    }
+
+    func circuitSceneRect(in size: CGSize) -> CGRect {
+        // Session paddock and overview share the same reserved camera rectangle.
+        // Changing only the zoom avoids a full-width detour on open/close.
+        if isPaddockExpanded, selectedCircuitSession == nil {
+            return CGRect(origin: .zero, size: size)
+        }
+        if isCircuitInfoPresented, let circuitInfoSceneRect {
+            return circuitInfoSceneRect
+        }
+        let top: CGFloat = circuitCommandsAreVisible ? min(76, size.height * 0.2) : 12
+        let bottom: CGFloat = areCircuitControlsVisible
+            ? (followedDriverNumber == nil ? min(120, size.height * 0.32) : min(205, size.height * 0.42))
+            : (followedDriverNumber == nil ? 52 : min(140, size.height * 0.3))
+        let right: CGFloat = circuitCommandsAreVisible && selectedCircuitSession != nil ? 68 : 0
+        return CGRect(
+            x: 0, y: top,
+            width: max(size.width - right, 80),
+            height: max(size.height - top - bottom, 80)
+        )
+    }
 }

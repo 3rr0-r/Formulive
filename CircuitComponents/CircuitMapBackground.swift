@@ -52,10 +52,15 @@ nonisolated struct CircuitMapShape: @unchecked Sendable {
     let revealStroke: CircuitMapStrokeGeometry?
     let distanceToTrack: CGFloat
     var revealStart: Double = 0
+    let waterRole: M3DWaterRole
+    let roadKind: M3DRoadKind
 
     init(path: CGPath, category: String, filled: Bool, bounds: CGRect, unitsPerMeter: CGFloat,
-         revealStroke: CircuitMapStrokeGeometry? = nil, distanceToTrack: CGFloat = 0) {
+         revealStroke: CircuitMapStrokeGeometry? = nil, distanceToTrack: CGFloat = 0, waterRole: M3DWaterRole = .none,
+         roadKind: M3DRoadKind = .none) {
         self.path = Path(path)
+        self.waterRole = waterRole
+        self.roadKind = roadKind
         self.revealStroke = revealStroke
         self.distanceToTrack = distanceToTrack
         self.category = category
@@ -165,7 +170,12 @@ nonisolated struct CircuitMapDocument: Decodable {
     let status: String
     let features: [Feature]
     struct Feature: Decodable {
-        struct Properties: Decodable { let category: String }
+        struct Properties: Decodable {
+            let category: String
+            var subcategory: String? = nil
+            var tags: Tags? = nil
+            struct Tags: Decodable { var bridge: String? = nil; var tunnel: String? = nil }
+        }
         let properties: Properties
         let geometry: Geometry
     }
@@ -206,11 +216,15 @@ nonisolated struct CircuitMapArchivePayload: Decodable {
 }
 actor CircuitMapLoader {
     static let shared = CircuitMapLoader()
-    private var cached: CircuitPreparedMap?
+    /// Fonds préparés gardés en mémoire : revenir sur un circuit ne relit ni ne reprépare ses ~50 000 formes.
+    // shortcut: 4 fonds au plus (NSCache les libère aussi sous pression mémoire) ; à mesurer sur appareil.
+    private let prepared: NSCache<NSString, Box> = { let cache = NSCache<NSString, Box>(); cache.countLimit = 4; return cache }()
+    private final class Box { let map: CircuitPreparedMap; init(_ map: CircuitPreparedMap) { self.map = map } }
     private var reports: [URL]?
     private var archives: [(url: URL, base: UInt64, size: UInt64, entry: CircuitMapArchiveIndex.Entry)]?
 
-    func invalidate() { cached = nil; reports = nil; archives = nil }
+    // `prepared` reste : sa clé porte l'empreinte du fichier, un fond remplacé ou supprimé change de clé.
+    func invalidate() { reports = nil; archives = nil }
 
     private func archiveData(root: URL, year: Int, circuit: String, event: String) throws -> Data? {
         if archives == nil {
@@ -241,7 +255,9 @@ actor CircuitMapLoader {
         guard !matches.isEmpty else { return nil } // Existing individual JSONs remain supported.
         guard matches.count == 1, let record = matches.first else { throw CocoaError(.fileReadCorruptFile) }
         guard let offset = record.entry.offset else {
+            #if DEBUG
             print("Circuit map \(circuit): \(record.entry.status) — \(record.entry.reason)")
+            #endif
             throw CocoaError(.fileNoSuchFile)
         }
         guard record.entry.length > 0, record.entry.length <= 256 * 1024 * 1024,
@@ -254,18 +270,32 @@ actor CircuitMapLoader {
         return data
     }
 
+    /// Fond téléchargé seul pour ce circuit (`FIAResources/<année>/maps/`), prioritaire sur l'archive entière.
+    private static func singleEntry(year: Int, circuit: String, event: String) -> (data: Data, sha256: String)? {
+        let folder = CircuitFIAFiles.file(year: year, name: "maps")
+        let names = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        for url in names where url.lastPathComponent.hasSuffix(".meta.json") {
+            guard let meta = (try? Data(contentsOf: url)).flatMap({ try? JSONDecoder().decode(CircuitMapEntryMeta.self, from: $0) }),
+                  meta.circuit == circuit, meta.event == event, !meta.file.contains("/"),
+                  let data = try? Data(contentsOf: folder.appendingPathComponent(meta.file)) else { continue }
+            return (data, meta.sha256)
+        }
+        return nil
+    }
+
     func load(root: URL, year: Int, circuit: String, event: String, allowReview: Bool,
               trackReference: [CGPoint]) throws -> CircuitPreparedMap? {
         let versionFile = CircuitFIAFiles.file(year: year,name: "CircuitMaps_\(year).f1maps").appendingPathExtension("version.json")
-        let revision = (try? Data(contentsOf: versionFile)).flatMap {
+        let single = Self.singleEntry(year: year, circuit: circuit, event: event)
+        let revision = single?.sha256 ?? (try? Data(contentsOf: versionFile)).flatMap {
             try? JSONDecoder().decode(CircuitFIAResource.self,from: $0).sha256
         } ?? ""
         let id = "\(year)|\(circuit)|\(event)|\(allowReview)|\(revision)"
-        if cached?.id == id { return cached }
+        if let hit = prepared.object(forKey: id as NSString) { return hit.map }
         let decoder = JSONDecoder()
         let map: CircuitMapDocument
         let transform: CircuitMapTransform
-        if let data = try archiveData(root: root, year: year, circuit: circuit, event: event) {
+        if let data = try single?.data ?? archiveData(root: root, year: year, circuit: circuit, event: event) {
             let payload = try decoder.decode(CircuitMapArchivePayload.self, from: data)
             guard payload.report.year == year, payload.report.fia_circuit == circuit,
                   payload.report.fia_event == event else { throw CocoaError(.fileReadCorruptFile) }
@@ -284,7 +314,9 @@ actor CircuitMapLoader {
                 }
             }
             guard matches.count == 1, let match = matches.first else {
+                #if DEBUG
                 print("Circuit map \(year)/\(circuit): expected one report, found \(matches.count)")
+                #endif
                 return nil
             }
             let folder = match.folder
@@ -299,11 +331,15 @@ actor CircuitMapLoader {
         } ?? false
         guard map.schema_version == 3, map.coordinate_system == "fia_image_units_not_WGS84",
               map.status == "alignment_candidate" || (map.status == "needs_review" && (qualityOK || allowReview)) else {
+            #if DEBUG
             print("Circuit map \(id): no usable calibration (\(map.status))")
+            #endif
             return nil
         }
         if map.status == "needs_review" && qualityOK {
+            #if DEBUG
             print("Circuit map \(id): calibrated within RMS/P95 limits; review note retained")
+            #endif
         }
         let m = transform.local_meters_to_fia, b = transform.local_bounds_m
         guard m.count == 3, m.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }),
@@ -327,11 +363,12 @@ actor CircuitMapLoader {
             }
             return result.isEmpty ? nil : result.copy()
         }
-        func append(_ geometry: CircuitMapDocument.Geometry, category: String) {
+        func append(_ geometry: CircuitMapDocument.Geometry, category: String, role: M3DWaterRole, road: M3DRoadKind) {
             for polygon in geometry.polygons {
-                if let p = path(polygon, closed: true) { shapes.append(CircuitMapShape(path: p, category: category, filled: true, bounds: p.boundingBoxOfPath, unitsPerMeter: CGFloat(units))) }
+                if let p = path(polygon, closed: true) { shapes.append(CircuitMapShape(path: p, category: category, filled: true, bounds: p.boundingBoxOfPath, unitsPerMeter: CGFloat(units), waterRole: role, roadKind: road)) }
             }
-            for line in geometry.lines {
+            // Les lignes d'eau (ruisseaux) ressemblaient à des frontières entre sections de carte : seules les surfaces d'eau sont dessinées.
+            for line in geometry.lines where category != "water" {
                 if let p = path([line], closed: false) {
                     var points = line.map { CGPoint(x: $0[0], y: $0[1]) }
                     func distance(_ point: CGPoint) -> CGFloat {
@@ -349,17 +386,24 @@ actor CircuitMapLoader {
                     if lastDistance < firstDistance { points.reverse() }
                     shapes.append(CircuitMapShape(path: p, category: category, filled: false,
                         bounds: p.boundingBoxOfPath, unitsPerMeter: CGFloat(units),
-                        revealStroke: CircuitMapStrokeGeometry(points: points), distanceToTrack: proximity))
+                        revealStroke: CircuitMapStrokeGeometry(points: points), distanceToTrack: proximity, waterRole: role, roadKind: road))
                 }
             }
-            for child in geometry.children { append(child, category: category) }
+            for child in geometry.children { append(child, category: category, role: role, road: road) }
         }
         for feature in map.features {
             try Task.checkCancellation()
-            append(feature.geometry, category: feature.properties.category)
+            let properties = feature.properties
+            append(feature.geometry, category: properties.category, role: M3DWaterRole(category: properties.category,
+                subcategory: properties.subcategory, bridge: properties.tags?.bridge.map { $0 != "no" } ?? false),
+                road: M3DRoadKind(category: properties.category, subcategory: properties.subcategory,
+                    tunnel: properties.tags?.tunnel.map { $0 != "no" } ?? false))
         }
         let order = ["other", "green", "agriculture", "forest", "water", "building", "road", "raceway"]
-        shapes.sort { (order.firstIndex(of: $0.category) ?? 0) < (order.firstIndex(of: $1.category) ?? 0) }
+        // Rangement par couche en une passe (ordre conservé dans chaque couche) : un tri de 50 000 formes coûtait 0,4 s.
+        var layers = [[CircuitMapShape]](repeating: [], count: order.count)
+        for shape in shapes { layers[order.firstIndex(of: shape.category) ?? 0].append(shape) }
+        shapes = Array(layers.joined())
         guard !shapes.isEmpty, let immutableClip = clip.copy() else { return nil }
         // Préparation unique hors du thread UI. L'ordre de peinture ne change
         // pas : seul le départ de chaque chemin dépend de sa proximité.
@@ -374,8 +418,10 @@ actor CircuitMapLoader {
         let result = CircuitPreparedMap(id: id, shapes: shapes, clip: Path(immutableClip), unitsPerMeter: CGFloat(units),
             surfaces: CircuitMapSpatialIndex(shapes: shapes, lines: false),
             lines: CircuitMapSpatialIndex(shapes: shapes, lines: true))
-        cached = result // Bounded to one prepared circuit.
+        if !revision.isEmpty { prepared.setObject(Box(result), forKey: id as NSString) }
+        #if DEBUG
         print("Circuit map \(id): loaded \(shapes.count) shapes (\(map.status))")
+        #endif
         return result
     }
 }
@@ -565,6 +611,13 @@ nonisolated enum CircuitMapViewportPaint {
     }
 }
 
+/// Dernière image de carte rastérisée. La vue 2D est détruite quand la 3D est affichée ; sans ce cache, son retour
+/// montrait pendant ~0,5 s le dessin vectoriel de secours (artefacts de triangles/hachures sur le sol).
+@MainActor
+private enum CircuitMapImageCache {
+    static var entry: (key: CircuitMapViewportPaint.Key, image: CGImage)?
+}
+
 @MainActor
 private struct CircuitCachedGeographicDrawing: View {
     let map: CircuitPreparedMap
@@ -577,7 +630,8 @@ private struct CircuitCachedGeographicDrawing: View {
             let key=CircuitMapViewportPaint.Key(map: map.id,camera: camera,size: geometry.size,
                 scale: max(1,displayScale),opacity: min(1,max(0,CIRCUIT_MAP_OPACITY)))
             ZStack(alignment: .topLeading) {
-                if let image, imageKey == key {
+                if let image = (imageKey == key ? image : nil)
+                    ?? (CircuitMapImageCache.entry?.key == key ? CircuitMapImageCache.entry?.image : nil) {
                     Image(decorative: image,scale: key.scale,orientation: .up)
                         .resizable().interpolation(.high)
                         .frame(width: key.size.width,height: key.size.height)
@@ -586,7 +640,7 @@ private struct CircuitCachedGeographicDrawing: View {
                 }
             }
             .task(id: key) {
-                guard key.size.width>0,key.size.height>0,imageKey != key else { return }
+                guard key.size.width>0,key.size.height>0,imageKey != key,CircuitMapImageCache.entry?.key != key else { return }
                 do {
                     // No bitmap per animation frame. Cancel until the camera
                     // stops; the vector drawing remains visible meanwhile.
@@ -599,6 +653,7 @@ private struct CircuitCachedGeographicDrawing: View {
                     try Task.checkCancellation()
                     var transaction=Transaction(animation: nil);transaction.disablesAnimations=true
                     withTransaction(transaction) { image=rendered;imageKey=key }
+                    CircuitMapImageCache.entry=(key,rendered)
                     CircuitPerformanceDiagnostics.shared.log("MAP_VIEWPORT_CACHE ready shapes=\(paint.shapes.count) pixels=\(rendered.width)x\(rendered.height) seconds=\(Date().timeIntervalSince(started))")
                 } catch is CancellationError {} catch {
                     // Keep the original vector view if caching is unavailable.

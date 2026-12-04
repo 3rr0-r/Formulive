@@ -10,6 +10,7 @@ struct M3DOptions: Equatable {
     var estimated: Bool
     var terrain: Bool
     var realisticSunlight: Bool = false
+    var buildingsHideTrack: Bool = true
 }
 
 struct M3DEnvironment: Decodable, Sendable {
@@ -26,6 +27,15 @@ struct M3DEnvironment: Decodable, Sendable {
         let normals: [Float]
         let indices: [UInt32]
         let parts: [Part]
+        /// Lot de monument (M3DLandmarks) : couleur, nature et rectangle de fenêtres par sommet. Absent des cartes du serveur.
+        struct Landmark: Decodable, Sendable {
+            /// Hauteur du terrain sous le monument, déjà comprise dans les positions ; nil s'il suit le terrain (tunnel).
+            var base: Float?
+            var paint: [UInt8]
+            var kinds: [UInt8]
+            var walls: [SIMD4<Float>]
+        }
+        var landmark: Landmark? = nil
     }
     struct Mapping: Decodable, Sendable {
         let matrix: [[Double]]
@@ -41,7 +51,7 @@ struct M3DEnvironment: Decodable, Sendable {
         let step: Double
         let columns: Int
         let rows: Int
-        let values: [Double]
+        var values: [Double]
         nonisolated func normal(east: Float,north: Float,elevation: Float) -> SIMD3<Float> {
             let x=min(Double(columns-1)-0.0001,max(0,(Double(east)-x0)/step))
             let y=min(Double(rows-1)-0.0001,max(0,(Double(north)-north0)/step))
@@ -52,6 +62,41 @@ struct M3DEnvironment: Decodable, Sendable {
             let dn=(fx+fy<=1 ? d-a : e-b)/step
             // World z is minus geographic north. The normal remains upwards.
             return simd_normalize(SIMD3(-Float(dx)*elevation,1,Float(dn)*elevation))
+        }
+        /// Relief aplani dans des anneaux (est, nord) à leur hauteur moyenne, raccord en douceur sur `margin` mètres autour.
+        nonisolated mutating func flatten(_ rings: [[SIMD2<Float>]], margin: Float) {
+            let points = rings.flatMap { $0 }
+            guard let first = points.first, columns > 1, rows > 1 else { return }
+            let lo = points.reduce(first) { simd_min($0, $1) } - margin, hi = points.reduce(first) { simd_max($0, $1) } + margin
+            let c0 = max(0, Int(floor((Double(lo.x) - x0) / step))), c1 = min(columns - 1, Int(ceil((Double(hi.x) - x0) / step)))
+            let r0 = max(0, Int(floor((Double(lo.y) - north0) / step))), r1 = min(rows - 1, Int(ceil((Double(hi.y) - north0) / step)))
+            guard c0 <= c1, r0 <= r1 else { return }
+            func gap(_ p: SIMD2<Float>) -> Float {
+                if rings.contains(where: { M3DLandmarks.contains($0, p) }) { return 0 }
+                var best = Float.greatestFiniteMagnitude
+                for ring in rings {
+                    for i in ring.indices {
+                        let a = ring[i], b = ring[(i + 1) % ring.count], ab = b - a
+                        let t = max(0, min(1, simd_dot(p - a, ab) / max(simd_dot(ab, ab), 0.0001)))
+                        best = min(best, simd_distance(p, a + ab * t))
+                    }
+                }
+                return best
+            }
+            var inside: [Double] = [], near: [(index: Int, gap: Float)] = []
+            for r in r0...r1 {
+                for c in c0...c1 {
+                    let g = gap(SIMD2(Float(x0 + Double(c) * step), Float(north0 + Double(r) * step)))
+                    if g == 0 { inside.append(values[r * columns + c]) }
+                    if g < margin { near.append((r * columns + c, g)) }
+                }
+            }
+            guard !inside.isEmpty else { return }
+            let target = inside.reduce(0, +) / Double(inside.count)
+            for n in near {
+                let t = Double(n.gap / margin), w = 1 - t * t * (3 - 2 * t)
+                values[n.index] += (target - values[n.index]) * w
+            }
         }
         nonisolated func height(east: Float, north: Float) -> Float {
             let x = min(Double(columns - 1) - 0.0001, max(0, (Double(east) - x0) / step))
@@ -69,12 +114,17 @@ struct M3DEnvironment: Decodable, Sendable {
     }
     let mapBoundary: Boundary
     let mapping: Mapping
-    let terrain: Terrain
+    var terrain: Terrain
     let buildingCount: Int
     let estimatedCount: Int
     let greenAreaCount: Int
     let preparedSchema: Int?
-    let preparedBuildings: [PreparedBatch]?
+    var preparedBuildings: [PreparedBatch]?
+    var landmarkColours: [String]? = nil
+    var landmarkCredits: [String]? = nil
+    /// Renseignés par PrototypeMapServer pour le sol de piste (M3DTrackGround) ; absents du fichier serveur.
+    var circuitName: String? = nil
+    var originLonLat: [Double]? = nil
 
     func world(_ point: CGPoint, relief: Bool, lift: Float = 0) -> SIMD3<Float> {
         let x = Double(point.x), y = Double(point.y)
@@ -139,29 +189,52 @@ nonisolated enum CircuitTerrainPaint {
         let sourceToPixels: CGAffineTransform
         let pixelSize: Int
     }
-    @MainActor static func snapshot(map: CircuitPreparedMap,mapping: M3DEnvironment.Mapping,
-                                   boundary: M3DEnvironment.Boundary,showsGreen: Bool,pixelSize: Int = CircuitTerrainPaint.resolution) -> Paint {
+    /// CGContext raster coordinates and mesh UVs use the SAME north/east map.
+    static func transform(mapping: M3DEnvironment.Mapping,boundary: M3DEnvironment.Boundary,pixelSize: Int) -> CGAffineTransform {
         let radius = CGFloat(boundary.radiusMeters), scale = CGFloat(pixelSize)/(2*radius)
         let m = mapping.matrix,t = mapping.translation
-        // CGContext raster coordinates and mesh UVs use the SAME north/east map.
-        let transform = CGAffineTransform(a: m[0][0]*scale,b: m[0][1]*scale,
+        return CGAffineTransform(a: m[0][0]*scale,b: m[0][1]*scale,
             c: m[1][0]*scale,d: m[1][1]*scale,
             tx: (t[0]-Double(boundary.center[0])+Double(radius))*Double(scale),
             ty: (t[1]-Double(boundary.center[1])+Double(radius))*Double(scale))
+    }
+    @MainActor static func snapshot(map: CircuitPreparedMap,mapping: M3DEnvironment.Mapping,
+                                   boundary: M3DEnvironment.Boundary,showsGreen: Bool,pixelSize: Int = CircuitTerrainPaint.resolution,
+                                   hidden: [[SIMD2<Float>]] = [],paved: [[SIMD2<Float>]] = []) -> Paint {
+        let m = mapping.matrix,t = mapping.translation
+        let transform = transform(mapping: mapping,boundary: boundary,pixelSize: pixelSize)
         let sourceBounds = CGRect(x: 0,y: 0,width: pixelSize,height: pixelSize).applying(transform.inverted())
         let indices = map.surfaces.visible(in: sourceBounds,shapes: map.shapes)
             + map.lines.visible(in: sourceBounds,shapes: map.shapes)
         let order = indices.map { map.shapes[$0] }
-        let shapes = order.compactMap { shape -> Shape? in
+        let onTop: Set<String> = ["building","road","raceway"]
+        let shapes = order.compactMap { shape -> (top: Bool, shape: Shape)? in
             if !showsGreen && ["green","forest","agriculture"].contains(shape.category) { return nil }
+            // Sentiers et pistes piétonnes : absents de la 3D. Les places (surfaces) restent.
+            if shape.roadKind == .path && !shape.filled { return nil }
+            // Emprises au sol (tribune, ancien bloc des stands) remplacées par le bâtiment des stands procédural.
+            if !hidden.isEmpty, shape.filled, shape.category == "building" || shape.category == "road" {
+                let x = Double(shape.bounds.midX), y = Double(shape.bounds.midY)
+                let centre = SIMD2(Float(m[0][0]*x + m[1][0]*y + t[0]), Float(m[0][1]*x + m[1][1]*y + t[1]))
+                if hidden.contains(where: { M3DLandmarks.contains($0, centre) }) { return nil }
+            }
             var red: CGFloat = 0,green: CGFloat = 0,blue: CGFloat = 0,alpha: CGFloat = 1
             UIColor(shape.color).getRed(&red,green: &green,blue: &blue,alpha: &alpha)
-            return Shape(path: shape.path.cgPath,rgba: [red,green,blue,alpha*CGFloat(CIRCUIT_MAP_OPACITY)],
+            return (onTop.contains(shape.category), Shape(path: shape.path.cgPath,rgba: [red,green,blue,alpha*CGFloat(CIRCUIT_MAP_OPACITY)],
                 filled: shape.filled,width: shape.stroke.lineWidth,cap: shape.stroke.lineCap,
                 join: shape.stroke.lineJoin,miter: shape.stroke.miterLimit,dash: shape.stroke.dash,
-                dashPhase: shape.stroke.dashPhase)
+                dashPhase: shape.stroke.dashPhase))
         }
-        return Paint(shapes: shapes,clip: map.clip.cgPath,sourceToPixels: transform,pixelSize: pixelSize)
+        // Enrobé du paddock (est, nord vers la carte source), sous les routes et bâtiments, sur les espaces verts.
+        let toSource = CGAffineTransform(a: m[0][0],b: m[0][1],c: m[1][0],d: m[1][1],tx: t[0],ty: t[1]).inverted()
+        let asphalt = paved.map { ring -> Shape in
+            let path = CGMutablePath()
+            path.addLines(between: ring.map { CGPoint(x: CGFloat($0.x),y: CGFloat($0.y)).applying(toSource) })
+            path.closeSubpath()
+            return Shape(path: path,rgba: [0.20,0.21,0.23,1],filled: true,width: 0,cap: .butt,join: .miter,miter: 10,dash: [],dashPhase: 0)
+        }
+        return Paint(shapes: shapes.filter { !$0.top }.map(\.shape) + asphalt + shapes.filter(\.top).map(\.shape),
+            clip: map.clip.cgPath,sourceToPixels: transform,pixelSize: pixelSize)
     }
     static func uv(east: Float,north: Float,boundary: M3DEnvironment.Boundary) -> SIMD2<Float> {
         let diameter = 2*boundary.radiusMeters

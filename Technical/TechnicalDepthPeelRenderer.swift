@@ -118,7 +118,7 @@ import simd
         let box = package.vehicle.boundingBox
         vehicleLength = max(0.01, box.max.x - box.min.x)
         metalView.delegate = self
-        print("[TechnicalRenderer] depth-peeling v2 PU · \(meshes.count) meshes · \(TechnicalCarSettings.transparencyLayers) layers")
+        appLog("[TechnicalRenderer] depth-peeling v2 PU · \(meshes.count) meshes · \(TechnicalCarSettings.transparencyLayers) layers")
     }
 
     func requestRender() { metalView.setNeedsDisplay() }
@@ -367,7 +367,7 @@ import simd
                     self.requestRender()
                 }
             }
-            if let error = buffer.error { print("[TechnicalRenderer] Metal error: \(error.localizedDescription)") }
+            if let error = buffer.error { appLog("[TechnicalRenderer] Metal error: \(error.localizedDescription)") }
         }
         let aspect = Float(drawable.texture.width) / Float(drawable.texture.height)
         let near = Float(camera.camera?.zNear ?? 0.1), far = Float(camera.camera?.zFar ?? 100)

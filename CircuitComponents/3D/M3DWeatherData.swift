@@ -180,7 +180,7 @@ final class M3DWeatherState {
 
 actor M3DWeatherHTTP {
     static let shared = M3DWeatherHTTP()
-    private let session = URLSession(configuration: .ephemeral)
+    private let session = URLSession(configuration: .serverEphemeral)
     nonisolated static func dayKey(_ date: Date) -> String {
         let calendar = M3DSolarClock.utcCalendar
         let parts = calendar.dateComponents([.year,.month,.day],from: date)

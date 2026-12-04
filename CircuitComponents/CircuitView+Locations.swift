@@ -1,13 +1,11 @@
 // CircuitView+Locations.swift — extracted from CircuitView(3).swift
+import os
 import SwiftUI
 import Foundation
 import UIKit
 import CryptoKit
 
 extension CircuitView {
-    func bestLapDurations(at time: TimeInterval) -> [Int: Double] {
-        followLapTiming.bestLaps(at: time)
-    }
 
     var carColours: [Int: String] {
         var colours: [Int: String] = [:]
@@ -24,8 +22,9 @@ extension CircuitView {
     }
 
     func livePlaybackDate(at now: Date) -> Date? {
-        guard let start = replayDataStart, let end = latestCarSampleDate else { return nil }
-        return min(end, max(start, now.addingTimeInterval(-6)))
+        guard let start = replayDataStart,
+              let end = isLiveFeedActive ? replayDataEnd : latestCarSampleDate else { return nil }
+        return min(end, max(start, now.addingTimeInterval(-liveDelay)))
     }
 
     /// Completed requests cover an interval even when no driver has a sample
@@ -45,6 +44,8 @@ extension CircuitView {
     }
 
     var carAnimationEnd: Date? {
+        // En direct, le bord du flux borne l'affichage, même sans position (drapeau rouge, calage en cours).
+        if followsSessionLive, isLiveFeedActive, let end = replayDataEnd { return end }
         guard let cursor = playbackDate, let end = replayDataEnd,
               let loadedEnd = bufferedPlaybackEnd(from: cursor) else { return playbackDate }
         if followsSessionLive { return min(end, min(loadedEnd, latestCarSampleDate ?? cursor)) }
@@ -55,7 +56,7 @@ extension CircuitView {
         guard let cursor = playbackDate else { return nil }
         if followsSessionLive, isSessionPlaying, !isScrubbingSession, !isLoadingCars,
            let end = carAnimationEnd {
-            return min(end, max(cursor, now.addingTimeInterval(-6)))
+            return min(end, max(cursor, now.addingTimeInterval(-liveDelay)))
         }
         guard isSessionPlaying, !isScrubbingSession, !isLoadingCars, !followsSessionLive,
               let end = replayDataEnd, let loadedEnd = bufferedPlaybackEnd(from: cursor) else { return cursor }
@@ -102,54 +103,25 @@ extension CircuitView {
                   advertisedEnd > scheduledStart else {
                 throw CircuitLocationError.message("Session dates unavailable.")
             }
-            let year = circuitBrowsingYear
             var transform: CircuitCalibrationRecord.Transform
             var pendingTransform: CircuitCalibrationRecord.Transform?
             var calibrationError: Error?
             var calibrationUpdates: Task<Void, Never>?
             defer { calibrationUpdates?.cancel() }
-            if circuit.metadata.year == 2026 && !PrototypeArchiveMode.enabled {
-                carLoadProgress = "Calage de la session…"
-                let points = BSplineEvaluator.sample(spline: circuit.track.spline,samples: 1200)
-                    .map { SIMD2<Double>(Double($0.x),Double($0.y)) }
-                guard let trackLength = circuit.track.officialLengthMeters ?? (circuit.circuitData?.circuitCentrelineLengthKm).map({ $0 * 1000 }),
-                      trackLength.isFinite, trackLength > 0 else {
-                    throw CircuitLocationError.message("Longueur officielle absente des données FIA du serveur.")
+            if circuit.metadata.year == 2026 && !PrototypeArchiveMode.enabled { carLoadProgress = "Calage de la session…" }
+            var iterator = try sessionCalibrations(session, circuit: circuit, scope: scope,
+                service: locationService).makeAsyncIterator()
+            guard let first = try await iterator.next(isolation: #isolation) else {
+                throw CircuitLocationError.message("Calibration serveur indisponible.")
+            }
+            transform = first
+            calibrationUpdates = Task { @MainActor in
+                do {
+                    // Repli, provisoire, définitif : tous les calages suivants comptent.
+                    while let next = try await iterator.next(isolation: #isolation) { pendingTransform = next }
+                } catch {
+                    if !Task.isCancelled { calibrationError = error }
                 }
-                let stream = AsyncThrowingStream<CircuitCalibrationRecord.Transform, Error> { continuation in
-                    let task = Task {
-                        do {
-                            let validated = try await PrototypeSessionCalibration.shared.resolve(
-                                session: session, target: points, trackLengthMeters: trackLength,
-                                network: scope.network, service: locationService,
-                                onProvisional: { continuation.yield($0) })
-                            continuation.yield(validated)
-                            continuation.finish()
-                        } catch {
-                            continuation.finish(throwing: error)
-                        }
-                    }
-                    continuation.onTermination = { _ in task.cancel() }
-                }
-                var iterator = stream.makeAsyncIterator()
-                guard let first = try await iterator.next(isolation: #isolation) else {
-                    throw CircuitLocationError.message("Calibration serveur indisponible.")
-                }
-                transform = first
-                calibrationUpdates = Task { @MainActor in
-                    do {
-                        pendingTransform = try await iterator.next(isolation: #isolation)
-                    } catch {
-                        if !Task.isCancelled { calibrationError = error }
-                    }
-                }
-            } else {
-                let calibration = try CircuitCalibrationLibrary.nearest(
-                    circuit: circuit,year: year,circuitKey: session.circuit_key)
-                guard let value = calibration.transform else {
-                    throw CircuitLocationError.message("Calibration transform unavailable.")
-                }
-                transform = value
             }
             try Task.checkCancellation()
             // Driver metadata is already fetched by runSessionPositionFeed.
@@ -174,7 +146,9 @@ extension CircuitView {
                 }
                 if let error = calibrationError {
                     if let routing = error as? CircuitSourceRoutingError, case .sourceChanged = routing { throw error }
+                    #if DEBUG
                     print("[CircuitCalibration] Final calibration unavailable: \(error.localizedDescription)")
+                    #endif
                     calibrationError = nil
                 }
                 let now = Date()
@@ -212,7 +186,7 @@ extension CircuitView {
                 let firstLapHint = followLapTiming.laps.first(where: {
                     $0.start >= scheduledStart.timeIntervalSince1970 && $0.start <= scheduledEnd.timeIntervalSince1970
                 }).map { Date(timeIntervalSince1970: $0.start) }
-                let desiredDate = followsSessionLive ? now.addingTimeInterval(-6)
+                let desiredDate = followsSessionLive ? now.addingTimeInterval(-liveDelay)
                     : (carSamples.isEmpty ? (firstLapHint ?? scheduledStart) : (playbackDate ?? scheduledStart))
                 let desiredIndex = min(availableCount - 1, max(firstIndex, Int(floor(desiredDate.timeIntervalSince(scheduledStart) / minute))))
                 let currentLiveIndex = availableCount - 1
@@ -249,8 +223,7 @@ extension CircuitView {
                     carLoadProgress = "\(carLoadedMinuteIndices.filter { $0 >= firstIndex && $0 < availableCount }.count)/\(availableCount - firstIndex) min"
                     let values = try await locationService.fetch(session: session.id, driver: nil,
                         after: requestStart, before: requestEnd.addingTimeInterval(0.001),
-                        transform: transform, baseURL: CircuitOpenF1Config.baseURL,
-                        token: CircuitOpenF1Config.accessToken)
+                        transform: transform, baseURL: CircuitLiveTimingConfig.baseURL)
                     try Task.checkCancellation()
                     guard selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id else { return }
                     mergeCarSamples(values)
@@ -289,8 +262,7 @@ extension CircuitView {
                     let openingProbe = max(scheduledStart, earliestCarSampleDate ?? firstLapHint ?? scheduledStart)
                     let prefix = try await locationService.fetch(session: session.id, driver: nil,
                         after: openingProbe.addingTimeInterval(-60), before: openingProbe.addingTimeInterval(0.001),
-                        transform: transform, baseURL: CircuitOpenF1Config.baseURL,
-                        token: CircuitOpenF1Config.accessToken)
+                        transform: transform, baseURL: CircuitLiveTimingConfig.baseURL)
                     try Task.checkCancellation()
                     guard selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id else { return }
                     mergeCarSamples(prefix)
@@ -320,8 +292,7 @@ extension CircuitView {
                         Int(floor(endingProbe.timeIntervalSince(scheduledStart) / minute))))
                     let suffix = try await locationService.fetch(session: session.id, driver: nil,
                         after: endingProbe.addingTimeInterval(-0.001), before: min(endingProbe.addingTimeInterval(60), Date()),
-                        transform: transform, baseURL: CircuitOpenF1Config.baseURL,
-                        token: CircuitOpenF1Config.accessToken)
+                        transform: transform, baseURL: CircuitLiveTimingConfig.baseURL)
                     try Task.checkCancellation()
                     guard selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id else { return }
                     mergeCarSamples(suffix)
@@ -342,8 +313,7 @@ extension CircuitView {
                     if end > start {
                         let values = try await locationService.fetch(session: session.id, driver: nil,
                             after: start.addingTimeInterval(-1), before: end.addingTimeInterval(0.001),
-                            transform: transform, baseURL: CircuitOpenF1Config.baseURL,
-                            token: CircuitOpenF1Config.accessToken)
+                            transform: transform, baseURL: CircuitLiveTimingConfig.baseURL)
                         try Task.checkCancellation()
                         guard selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id else { return }
                         mergeCarSamples(values)
@@ -364,15 +334,14 @@ extension CircuitView {
                         try await Task.sleep(for: .seconds(3))
                         let tail = try await locationService.fetch(session: session.id, driver: nil,
                             after: scheduledEnd.addingTimeInterval(-60), before: scheduledEnd.addingTimeInterval(1),
-                            transform: transform, baseURL: CircuitOpenF1Config.baseURL,
-                            token: CircuitOpenF1Config.accessToken)
+                            transform: transform, baseURL: CircuitLiveTimingConfig.baseURL)
                         try Task.checkCancellation()
                         guard selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id else { return }
                         mergeCarSamples(tail)
                         liveTailFinished = true
                     }
                     guard let first = earliestCarSampleDate, let last = latestCarSampleDate else {
-                        throw CircuitLocationError.message("No OpenF1 positions available for this session.")
+                        throw CircuitLocationError.message("No positions available for this session.")
                     }
                     replayDataStart = first
                     replayDataEnd = last
@@ -382,6 +351,14 @@ extension CircuitView {
                     if let cursor = playbackDate {
                         playbackDate = min(last, max(first, cursor))
                         playbackWallClock = Date()
+                    }
+                    // Le calage définitif peut arriver après les positions chargées avec le repli.
+                    if let updates = calibrationUpdates {
+                        await withTaskCancellationHandler { await updates.value } onCancel: { updates.cancel() }
+                        if let upgrade = pendingTransform, !Task.isCancelled,
+                           selectedCircuitSessionKey == session.id && playbackRequestScope?.id == scope.id {
+                            reprojectCarSamples(from: transform, to: upgrade)
+                        }
                     }
                     return
                 }
@@ -395,8 +372,61 @@ extension CircuitView {
         }
     }
 
+    /// Calage de la séance : transformation provisoire puis définitive (2026), sinon celle livrée avec l'app.
+    /// `fallback` : tant que le serveur n'a rien donné, le calage de repli (année précédente) est émis d'abord.
+    func sessionCalibrations(_ session: CircuitSessionOption, circuit: FIACircuit, scope: CircuitDataRequestScope,
+        service: CircuitLocationService, fallback: Bool = true) throws -> AsyncThrowingStream<CircuitCalibrationRecord.Transform, Error> {
+        if circuit.metadata.year == 2026 && !PrototypeArchiveMode.enabled {
+            let points = BSplineEvaluator.sample(spline: circuit.track.spline,samples: 1200)
+                .map { SIMD2<Double>(Double($0.x),Double($0.y)) }
+            guard let trackLength = circuit.track.officialLengthMeters ?? (circuit.circuitData?.circuitCentrelineLengthKm).map({ $0 * 1000 }),
+                  trackLength.isFinite, trackLength > 0 else {
+                throw CircuitLocationError.message("Longueur officielle absente des données FIA du serveur.")
+            }
+            return AsyncThrowingStream { continuation in
+                let delivered = OSAllocatedUnfairLock(initialState: false)
+                let substitute = Task {
+                    guard fallback else { return }
+                    do {
+                        let value = try await CircuitFallbackCalibration.transform(session: session,
+                            circuit: circuit, target: points, trackLengthMeters: trackLength)
+                        delivered.withLock { if !$0 { continuation.yield(value) } }
+                    } catch {
+                        #if DEBUG
+                        print("[CircuitCalibration] Fallback unavailable session=\(session.id): \(error)")
+                        #endif
+                    }
+                }
+                let task = Task {
+                    do {
+                        let validated = try await PrototypeSessionCalibration.shared.resolve(
+                            session: session, target: points, trackLengthMeters: trackLength,
+                            network: scope.network, service: service,
+                            onProvisional: { value in delivered.withLock { $0 = true; continuation.yield(value) } })
+                        delivered.withLock { $0 = true; continuation.yield(validated) }
+                        substitute.cancel()
+                        continuation.finish()
+                    } catch {
+                        await substitute.value
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in task.cancel(); substitute.cancel() }
+            }
+        }
+        let calibration = try CircuitCalibrationLibrary.nearest(
+            circuit: circuit,year: circuitBrowsingYear,circuitKey: session.circuit_key)
+        guard let value = calibration.transform else {
+            throw CircuitLocationError.message("Calibration transform unavailable.")
+        }
+        return AsyncThrowingStream { continuation in
+            continuation.yield(value)
+            continuation.finish()
+        }
+    }
+
     @MainActor
-    private func reprojectCarSamples(
+    func reprojectCarSamples(
         from old: CircuitCalibrationRecord.Transform,
         to new: CircuitCalibrationRecord.Transform
     ) {
@@ -420,7 +450,7 @@ extension CircuitView {
         for driver in carSamples.keys { overtakeDetectionCache.invalidate(driver: driver) }
     }
 
-    /// OpenF1 can attach telemetry from a different activity block to a
+    /// The server can attach telemetry from a different activity block to a
     /// session_key. A key alone does not identify the relevant time span.
     /// Keep the measured block(s) touching this session's scheduled window and
     /// their continuous extensions. Interior gaps/red flags remain on the timeline.
@@ -466,6 +496,11 @@ extension CircuitView {
         for (number, incoming) in updates where !incoming.isEmpty {
             historicalProgress.invalidate(driver: number, samples: incoming)
             overtakeDetectionCache.invalidate(driver: number)
+            // Cas courant (minutes qui s'enchaînent) : ajout en place, sans recopier l'historique.
+            if let lastTime = carSamples[number]?.last?.time, let firstNew = incoming.first?.time, lastTime < firstNew {
+                carSamples[number]?.append(contentsOf: incoming)
+                continue
+            }
             let old = carSamples[number] ?? []
             var merged: [CircuitLocationSample] = []
             merged.reserveCapacity(old.count + incoming.count)
@@ -494,7 +529,8 @@ extension CircuitView {
         }
         // Ordinary minute windows inside the session cannot introduce a block
         // from another day. Avoid scanning/copying the entire cache for them.
-        if let session = selectedCircuitSession, let start = session.startDate?.timeIntervalSince1970,
+        // Jamais pendant le direct : une séance prolongée rebalaierait tout le cache à chaque seconde.
+        if !isLiveFeedActive, let session = selectedCircuitSession, let start = session.startDate?.timeIntervalSince1970,
            let end = session.endDate?.timeIntervalSince1970,
            updates.values.contains(where: { samples in
                (samples.first.map { $0.time < start } ?? false) || (samples.last.map { $0.time > end } ?? false)
@@ -505,9 +541,10 @@ extension CircuitView {
             let now = Date()
             let cursor = visiblePlaybackDate(at: now) ?? playbackDate
             replayDataStart = first
-            replayDataEnd = last
-            if !isScrubbingSession, let cursor, cursor < first || cursor > last {
-                playbackDate = min(last, max(first, cursor))
+            let end = isLiveFeedActive ? max(last, replayDataEnd ?? last) : last
+            replayDataEnd = end
+            if !isScrubbingSession, let cursor, cursor < first || cursor > end {
+                playbackDate = min(end, max(first, cursor))
                 playbackWallClock = now
             }
         }
@@ -526,7 +563,7 @@ extension CircuitView {
                         Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(CircuitL10n.text("Retry OpenF1 positions"))
+                    .accessibilityLabel(CircuitL10n.text("Retry positions"))
                 } else {
                     CircuitLoadingIndicator(diameter: 20, label: "Loading car positions",
                         isLoading: isLoadingCars || !carDownloadComplete || isCarPlaybackBuffering)
@@ -548,6 +585,12 @@ extension CircuitView {
         defer { CircuitPerformanceDiagnostics.shared.end(performanceSpan) }
         let grouped = Dictionary(grouping: updates, by: \.driverNumber)
         for (number, values) in grouped {
+            let incoming = values.sorted { $0.timestamp < $1.timestamp }
+            if let last = replayPositions[number]?.last?.timestamp, let first = incoming.first?.timestamp, last < first,
+               zip(incoming, incoming.dropFirst()).allSatisfy({ $0.timestamp < $1.timestamp }) {
+                replayPositions[number]?.append(contentsOf: incoming)
+                continue
+            }
             var byTimestamp: [Date: CircuitReplayPosition] = [:]
             for value in replayPositions[number] ?? [] { byTimestamp[value.timestamp] = value }
             for value in values { byTimestamp[value.timestamp] = value }
@@ -590,31 +633,6 @@ extension CircuitView {
     var visiblePenaltyMessages: [CircuitPenaltyMessage] {
         guard let date = visiblePlaybackDate(at: Date()) else { return [] }
         return Array(raceControlHistory.messages(at: date.timeIntervalSince1970))
-    }
-
-    var visibleDriverDecisionMessages: [Int: [CircuitPenaltyMessage]] {
-        guard let date = visiblePlaybackDate(at: Date()) else { return [:] }
-        return raceControlHistory.driverMessages(at: date.timeIntervalSince1970)
-    }
-
-    func driverDecisionMessages(_ number: Int) -> [CircuitPenaltyMessage] {
-        guard let date = visiblePlaybackDate(at: Date()) else { return [] }
-        return raceControlHistory.messages(driver: number, at: date.timeIntervalSince1970)
-    }
-
-    func refreshRaceControlState() {
-        let span = CircuitPerformanceDiagnostics.shared.begin("RaceControlState")
-        defer { CircuitPerformanceDiagnostics.shared.end(span) }
-        if let date = visiblePlaybackDate(at: Date()), let newest = raceControlHistory.incidents(at: date.timeIntervalSince1970).last,
-           newest.id != lastPenaltyID {
-            if lastPenaltyID == nil || newest.time >= (raceControlHistory.messages.first { $0.id == lastPenaltyID }?.time ?? 0) {
-                if !newest.resolved { penaltiesUnread = !isPenaltiesPresented }
-            }
-            lastPenaltyID = newest.id
-        }
-        let next = visiblePlaybackDate(at: Date()).map { raceControlHistory.state(at: $0.timeIntervalSince1970) }
-            ?? CircuitRaceControlState()
-        if next != raceControlState { raceControlState = next }
     }
 
 }

@@ -50,7 +50,39 @@ struct AppBottomMenuLiftKey: PreferenceKey {
     }
 }
 
+private struct AppVerticalEdgeKey: EnvironmentKey {
+    static let defaultValue: HorizontalEdge? = nil
+}
+
+private struct AppIsInnerScreenKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+/// Largeur que le menu vertical (Duo ouvert) occupe de chaque côté de l'écran : marge, menu, espace. Zéro sans menu vertical.
+struct AppMenuInset: Equatable {
+    var leading: CGFloat = 0
+    var trailing: CGFloat = 0
+}
+
+private struct AppMenuInsetKey: EnvironmentKey {
+    static let defaultValue = AppMenuInset()
+}
+
 extension EnvironmentValues {
+    var appMenuInset: AppMenuInset {
+        get { self[AppMenuInsetKey.self] }
+        set { self[AppMenuInsetKey.self] = newValue }
+    }
+    /// Bord du menu vertical : barre latérale du système (Duo ouvert) ou rail dessiné par l'app (iPad).
+    var appVerticalEdge: HorizontalEdge? {
+        get { self[AppVerticalEdgeKey.self] }
+        set { self[AppVerticalEdgeKey.self] = newValue }
+    }
+    /// iPhone Duo ouvert ou iPad en largeur régulière : menu vertical et mises en page de l'écran intérieur.
+    var appIsInnerScreen: Bool {
+        get { self[AppIsInnerScreenKey.self] }
+        set { self[AppIsInnerScreenKey.self] = newValue }
+    }
     var appBottomFilterPadding: CGFloat? {
         get { self[AppBottomFilterPaddingKey.self] }
         set { self[AppBottomFilterPaddingKey.self] = newValue }
@@ -123,13 +155,16 @@ struct AppVerticalToolbarContentKey: PreferenceKey {
 
 struct MainTabView: View {
     private enum Tab: Hashable, CaseIterable {
-        case home, grid, circuit, technical, settings
+        case home, grid, circuit, technical, predictions, settings
+        /// La grille 3D n'a pas d'entrée de menu : on y arrive depuis l'analyse des Grands Prix.
+        static let allCases: [Tab] = [.home, .circuit, .technical, .predictions, .settings]
         var icon: String {
             switch self {
             case .home: return "house.fill"
             case .grid: return "square.grid.2x2.fill"
             case .circuit: return "point.topleft.down.to.point.bottomright.curvepath"
             case .technical: return "wrench.and.screwdriver.fill"
+            case .predictions: return "gamecontroller.fill" // repli : le menu dessine l'envahisseur pixel art
             case .settings: return "gearshape.fill"
             }
         }
@@ -139,6 +174,7 @@ struct MainTabView: View {
             case .grid: return CircuitL10n.text("Grid")
             case .circuit: return CircuitL10n.text("Circuit")
             case .technical: return TechnicalL10n.string("Technical")
+            case .predictions: return String(localized: "Game", locale: CircuitL10n.locale(language: UserDefaults.standard.string(forKey: AppPreferenceKey.language) ?? "system"))
             case .settings: return CircuitL10n.text("Settings")
             }
         }
@@ -150,6 +186,11 @@ struct MainTabView: View {
     @AppStorage(AppPreferenceKey.language) private var language = "system"
 
     @State private var selectedTab: Tab = .home
+    /// Dernière page affichée sous le panneau Réglages (barre latérale).
+    @State private var lastContentTab: Tab = .home
+    @State private var settingsMounted = false
+    @State private var settingsShown = false
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var pendingHomeRoute: FormuliveHomeRoute?
     @State private var pageBottomMenuLift: CGFloat = 0
     @State private var pageVerticalToolbar = AppVerticalToolbarContent()
@@ -158,9 +199,18 @@ struct MainTabView: View {
     @State private var verticalSystemStatusFrame: CGRect = .zero
     @State private var verticalWindowBounds: CGRect = .zero
     @State private var isMenuExpanded = true
+    @State private var menuProgress: CGFloat = 1
     @State private var inactivityID = UUID()
     @State private var menuInteractions = AppMenuInteractionCoordinator()
     @State private var hasMenuAppeared = false
+    /// Glissement du doigt sur la barre : index d'ancrage de la bulle + abscisse du doigt.
+    private struct MenuDrag { var anchor: Int; var x: CGFloat }
+    @State private var menuDrag: MenuDrag?
+    @State private var bubbleOn = false
+    @State private var bubbleL: CGFloat = 0
+    @State private var bubbleR: CGFloat = 0
+    @State private var bubbleSlot: CGFloat = 60
+    @State private var bubbleTask: Task<Void, Never>?
 
     private let collapseDelay: Duration = .seconds(15)
     private let collapsedDiameter: CGFloat = 44
@@ -178,6 +228,7 @@ struct MainTabView: View {
 
     private var menuAnimation: Animation? {
         reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86)
+            .speed(1 / AppDebug.menuSlowdown)
     }
     private var reservedTrailingSpace: CGFloat {
         isMenuExpanded ? 0 : collapsedDiameter + controlsGap
@@ -189,11 +240,21 @@ struct MainTabView: View {
     var body: some View {
         Group {
             if #available(iOS 27.1, *) {
-                AppAdaptiveTabBarHost { verticalEdge in
-                    NavigationStack {
+                AppAdaptiveTabBarHost { edge, usesSystemBar in
+                    // La barre d'outils du système ne sert que là où elle sait être verticale.
+                    let verticalEdge = usesSystemBar ? edge : nil
+                    return NavigationStack {
                         GeometryReader { geometry in
                             mainContent(bottomSafeArea: geometry.safeAreaInsets.bottom,
-                                        verticalEdge: verticalEdge)
+                                        verticalEdge: edge)
+                        }
+                        .overlay(alignment: .trailing) {
+                            if edge != nil, !usesSystemBar { padRail }
+                        }
+                        .background {
+                            AppTrailingSafeArea(inset: edge != nil && !usesSystemBar
+                                ? expandedScreenMargin + verticalMenuWidth + 12 : 0)
+                                .frame(width: 0, height: 0)
                         }
                         .onPreferenceChange(AppVerticalToolbarContentKey.self) { content in
                             pageVerticalToolbar = content
@@ -225,6 +286,7 @@ struct MainTabView: View {
                             if verticalEdge != nil {
                                 ToolbarItem(placement: .bottomBar) {
                                     verticalMorphingMenu
+                                        .offset(y: 5)
                                         .environment(menuInteractions)
                                         .environment(\.locale, CircuitL10n.locale(language: language))
                                 }
@@ -247,7 +309,10 @@ struct MainTabView: View {
         }
         .sheet(item: $pendingHomeRoute) { route in
             NavigationStack {
-                FormuliveHomePendingView(route: route)
+                Group {
+                    if route == .standings { StandingsView(year: selection.selectedYear) }
+                    else { FormuliveHomePendingView(route: route) }
+                }
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button { pendingHomeRoute = nil } label: {
@@ -263,12 +328,13 @@ struct MainTabView: View {
     }
 
     private var verticalMorphingMenu: some View {
-        let reducedDiameter = verticalMenuWidth
-        return verticalMenuSurface(width: isMenuExpanded ? verticalMenuWidth : reducedDiameter,
-                                   height: isMenuExpanded ? verticalMenuSize.height : reducedDiameter,
-                                   isVertical: true)
+        let axis = MenuAxis(vertical: true)
+        let thickness = verticalMenuWidth
+        return menuSurface(axis, size: CGSize(width: thickness,
+                                              height: isMenuExpanded ? verticalMenuSize.height : thickness),
+                           fullLength: verticalMenuSize.height)
             // L'encombrement ouvert reste constant ; le cercle est ancré en bas.
-            .frame(width: verticalMenuWidth, height: verticalMenuSize.height, alignment: .bottomTrailing)
+            .frame(width: thickness, height: verticalMenuSize.height, alignment: .bottomTrailing)
             .background {
                 AppWindowFrameReader(onChange: { verticalMenuWindowFrame = $0 },
                                      onWindowBoundsChange: { verticalWindowBounds = $0 })
@@ -276,6 +342,31 @@ struct MainTabView: View {
                     .accessibilityHidden(true)
             }
             .appControlEntrance(isVisible: hasMenuAppeared, index: 0, anchor: .bottom)
+    }
+
+    /// iPad : même colonne que sur le Duo ouvert (outils de la page en haut, menu en bas).
+    private var padRail: some View {
+        VStack(spacing: 0) {
+            Group {
+                if selectedTab == .technical, let tools = pageVerticalToolbar.view {
+                    tools
+                } else {
+                    Color.clear.frame(width: verticalMenuWidth, height: 44).allowsHitTesting(false)
+                }
+            }
+            .background {
+                AppWindowFrameReader(onChange: { verticalControlsTopWindowFrame = $0 })
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            Spacer(minLength: 0)
+            verticalMorphingMenu
+        }
+        .padding(.vertical, 8)
+        .padding(.trailing, expandedScreenMargin)
+        .environment(menuInteractions)
+        .environment(\.locale, CircuitL10n.locale(language: language))
+        .ignoresSafeArea(.container, edges: .trailing)
     }
 
     private func mainContent(bottomSafeArea: CGFloat,
@@ -290,7 +381,7 @@ struct MainTabView: View {
         let menuBottom = bottomMargin - menuOffset
         let filterPadding = isMenuExpanded
             ? menuBottom + expandedHeight + 12 + controlsOffset
-            : menuBottom + collapsedDiameter / 2 - 22 + controlsOffset
+            : menuBottom + collapsedDiameter + controlsGap + controlsOffset
         let menuScreenMargin: CGFloat = verticalWindowBounds.width > 0 && verticalMenuWindowFrame.width > 0
             ? max(0, verticalEdge == .leading
                 ? verticalMenuWindowFrame.minX - verticalWindowBounds.minX
@@ -298,8 +389,22 @@ struct MainTabView: View {
             : expandedScreenMargin
 
         return ZStack(alignment: .bottom) {
-            pages
+            pages(overlaysSettings: true)
+                .environment(\.appSettingsPresented, selectedTab == .settings)
                 .environment(\.appDuoControlsMargin, menuScreenMargin)
+                .environment(\.appIsInnerScreen, isVerticalMenu && sizeClass == .regular)
+                .environment(\.appMenuInset, {
+                    let inset = menuScreenMargin + verticalMenuWidth + 12
+                    return AppMenuInset(leading: verticalEdge == .leading ? inset : 0, trailing: verticalEdge == .trailing ? inset : 0)
+                }())
+            .environment(\.openGrid3D, { year, sessionKey in
+                selection.selectedYear = year
+                selection.selectedSessionKey = sessionKey
+                select(.grid)
+            })
+                .onChange(of: isVerticalMenu && sizeClass == .regular, initial: true) { _, inner in
+                    HomeDriverWidget.compactShapes = inner
+                }
                 .environment(\.appBottomMenuTrailingSpace, isVerticalMenu ? 0 : reservedTrailingSpace)
                 .environment(\.appBottomMenuBottomSpace, bottomReservation)
                 .environment(\.appBottomControlsOffset, controlsOffset)
@@ -310,6 +415,23 @@ struct MainTabView: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
+            if settingsMounted {
+                if sizeClass == .regular {
+                    // Écran large : un toucher hors du panneau le ferme.
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture { select(lastContentTab) }
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(settingsShown)
+                }
+                AppSettingsPanel(isWide: sizeClass == .regular,
+                                 bottomInset: isVerticalMenu ? 0 : (isMenuExpanded ? bottomReservation + bottomSafeArea : 56))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    // Le panneau sort de derrière le bouton Réglages du menu, et y retourne en se fermant
+                    // (état explicite : l'ouverture et la fermeture sont le même mouvement, dans les deux sens).
+                    .scaleEffect(settingsShown ? 1 : 0.04, anchor: .bottomTrailing)
+                    .opacity(settingsShown ? 1 : 0)
+                    .allowsHitTesting(settingsShown)
+            }
             if !isVerticalMenu {
                 morphingMenu
                     .appControlEntrance(isVisible: hasMenuAppeared, index: 0, anchor: .bottom)
@@ -320,7 +442,7 @@ struct MainTabView: View {
             }
         }
         .onPreferenceChange(AppBottomMenuLiftKey.self) { lift in pageBottomMenuLift = lift }
-        .background {
+                .background {
             if isVerticalMenu, selectedTab == .technical || selectedTab == .circuit,
                let controls = pageVerticalToolbar.bottomView, verticalMenuWindowFrame.height > 0,
                (selectedTab == .circuit) == pageVerticalToolbar.revision.hasPrefix("circuit|"),
@@ -357,20 +479,30 @@ struct MainTabView: View {
         .environment(menuInteractions)
         .environment(\.locale, CircuitL10n.locale(language: language))
         .task { await AppStartupSync.shared.run(year: selection.selectedYear) }
+        // Le direct s'enregistre dès le lancement, quel que soit l'onglet affiché.
+        .task { await CircuitLiveRecorder.shared.run() }
         .task(id: AppMenuInactivityKey(revision: inactivityID, isVerticalMenu: isVerticalMenu)) {
-            guard isMenuExpanded, scenePhase == .active, !menuInteractions.isBusy else { return }
+            guard isMenuExpanded, scenePhase != .background, !menuInteractions.isBusy else { return }
             do { try await Task.sleep(for: collapseDelay) } catch { return }
             guard !Task.isCancelled else { return }
             collapseMenu()
         }
         .onChange(of: scenePhase) { _, _ in restartCollapseDelay() }
-        .onChange(of: selectedTab) { _, _ in restartCollapseDelay() }
+        .onChange(of: selectedTab) { _, tab in
+            if tab != .settings { lastContentTab = tab }
+            setSettingsPresented(tab == .settings)
+            restartCollapseDelay()
+        }
         .onChange(of: menuInteractions.isBusy) { _, _ in restartCollapseDelay() }
         .onChange(of: menuInteractions.collapseRevision) { _, _ in collapseMenu() }
     }
 
-    private var pages: some View {
-        TabView(selection: $selectedTab) {
+    /// Avec la barre latérale, Réglages n'est plus une page : c'est un panneau de verre sur la page précédente.
+    private func pages(overlaysSettings: Bool) -> some View {
+        let tabSelection = overlaysSettings
+            ? Binding(get: { lastContentTab }, set: { selectedTab = $0 })
+            : $selectedTab
+        return TabView(selection: tabSelection) {
             HomeView(
                 season: Binding(get: { selection.selectedYear },
                                 set: { selection.selectedYear = $0 }),
@@ -392,10 +524,16 @@ struct MainTabView: View {
                 .tabItem { Label(Tab.technical.title, systemImage: Tab.technical.icon) }
                 .tag(Tab.technical)
                 .toolbar(.hidden, for: .tabBar)
-            AppSettingsView()
-                .tabItem { Label(Tab.settings.title, systemImage: Tab.settings.icon) }
-                .tag(Tab.settings)
+            PredictionsView()
+                .tabItem { Label(Tab.predictions.title, systemImage: Tab.predictions.icon) }
+                .tag(Tab.predictions)
                 .toolbar(.hidden, for: .tabBar)
+            if !overlaysSettings {
+                AppSettingsView()
+                    .tabItem { Label(Tab.settings.title, systemImage: Tab.settings.icon) }
+                    .tag(Tab.settings)
+                    .toolbar(.hidden, for: .tabBar)
+            }
         }
     }
 
@@ -413,23 +551,29 @@ struct MainTabView: View {
 
     private var morphingMenu: some View {
         GeometryReader { geometry in
-            menuSurface(width: isMenuExpanded ? geometry.size.width : collapsedDiameter,
-                        height: isMenuExpanded ? expandedHeight : collapsedDiameter)
+            let axis = MenuAxis(vertical: false)
+            menuSurface(axis, size: CGSize(width: isMenuExpanded ? geometry.size.width : collapsedDiameter,
+                                           height: isMenuExpanded ? expandedHeight : collapsedDiameter),
+                        fullLength: geometry.size.width)
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: isMenuExpanded ? .bottom : .bottomTrailing)
         }
         .frame(height: expandedHeight)
     }
 
-    private func menuSurface(width: CGFloat, height: CGFloat) -> some View {
+    /// Même barre pour les deux orientations : `axis` transpose longueur et épaisseur.
+    private func menuSurface(_ axis: MenuAxis, size: CGSize, fullLength: CGFloat) -> some View {
         Group {
             if #available(iOS 26.0, *) {
-                menuContents(width: width, height: height)
+                menuContents(axis, size: size, fullLength: fullLength)
                     .glassEffect(.regular.interactive(), in: Capsule())
             } else {
-                menuContents(width: width, height: height)
+                menuContents(axis, size: size, fullLength: fullLength)
                     .background(.regularMaterial, in: Capsule())
             }
+        }
+        .overlay(alignment: .topLeading) {
+            bubbleLayers(axis, slot: fullLength / CGFloat(Tab.allCases.count), size: size)
         }
         .background {
             AppMenuOutsideInteractionObserver(isEnabled: isMenuExpanded, onOutsideInteraction: collapseMenu)
@@ -438,27 +582,209 @@ struct MainTabView: View {
         }
     }
 
-    private func menuContents(width: CGFloat, height: CGFloat) -> some View {
+    private func menuContents(_ axis: MenuAxis, size: CGSize, fullLength: CGFloat) -> some View {
         GeometryReader { geometry in
             let tabs = Tab.allCases
-            let itemWidth = geometry.size.width / CGFloat(tabs.count)
+            let slot = fullLength / CGFloat(tabs.count)
+            let rect = bubbleRect(cross: axis.cross(geometry.size))
+            let real = axis.real(rect)
             ZStack {
                 ForEach(Array(tabs.enumerated()), id: \.element) { index, tab in
-                    menuButton(tab, index: index, itemWidth: itemWidth, containerSize: geometry.size)
+                    menuButton(tab, index: index, axis: axis, fullLength: fullLength, containerSize: geometry.size,
+                               inBubble: bubbleOn && abs(rect.midX - slot * (CGFloat(index) + 0.5)) < rect.width / 2 - slot * 0.3)
+                }
+            }
+            // Sous la bulle, seules les icônes bleues déformées restent visibles : plus de double image blanche/bleue.
+            .mask {
+                if bubbleOn, isMenuExpanded {
+                    Rectangle().overlay {
+                        Capsule().frame(width: real.width, height: real.height)
+                            .position(x: real.midX, y: real.midY).blendMode(.destinationOut)
+                    }.compositingGroup()
+                } else { Rectangle() }
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(isMenuExpanded ? menuGlide(axis, slot: slot) : nil)
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    /// Icône + libellé d'un onglet : source unique, utilisée par la barre ET par la copie bleue sous la bulle.
+    /// Taille fixe + scaleEffect : un changement de police s'anime depuis le bord gauche et décalait l'icône.
+    private func menuFace(_ tab: Tab, expanded: Bool, compact: Bool = false) -> some View {
+        ZStack {
+            Group {
+                if tab == .predictions {
+                    PixelInvaderIcon().frame(width: 38, height: 27)
+                } else {
+                    Image(systemName: tab.icon).font(.system(size: 22, weight: .semibold))
+                }
+            }
+                .scaleEffect(expanded ? (compact ? 16.0 / 22.0 : 1) : (compact ? 15.0 : 18.0) / 22.0)
+                .offset(y: expanded ? (compact ? -8 : -9) : 0)
+            Text(tab.title)
+                .font(compact ? .system(size: 9, weight: .medium) : .caption2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(.horizontal, 3)
+                .offset(y: compact ? 13 : 18)
+                .opacity(expanded ? 1 : 0)
+        }
+    }
+
+    private func bubbleTintedIcons(_ axis: MenuAxis, slot: CGFloat, size: CGSize) -> some View {
+        let cross = axis.cross(size)
+        return ZStack(alignment: .topLeading) {
+            ForEach(Array(Tab.allCases.enumerated()), id: \.element) { index, tab in
+                menuFace(tab, expanded: true, compact: axis.vertical)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: axis.size(along: slot, cross: cross).width, height: axis.size(along: slot, cross: cross).height)
+                .position(axis.point(along: slot * (CGFloat(index) + 0.5), cross: cross / 2))
+            }
+        }
+        .frame(width: axis.size(along: slot * CGFloat(Tab.allCases.count), cross: cross).width,
+               height: axis.size(along: slot * CGFloat(Tab.allCases.count), cross: cross).height,
+               alignment: .topLeading)
+    }
+
+    /// Calques de la bulle, dessinés HORS de la surface de verre de la barre : celle-ci rogne ses enfants.
+    @ViewBuilder
+    private func bubbleLayers(_ axis: MenuAxis, slot: CGFloat, size: CGSize) -> some View {
+        if bubbleOn, isMenuExpanded, #available(iOS 26.0, *) {
+            let cross = axis.cross(size)
+            let rect = bubbleRect(cross: cross)
+            let real = axis.real(rect)
+            let alongScale = min(1.25, max(0.85, rect.width / (bubbleSlot + Self.bubbleExtraWidth)))
+            let crossScale = rect.height / (cross + Self.bubbleExtraHeight)
+            ZStack(alignment: .topLeading) {
+                Color.clear
+                    .frame(width: real.width, height: real.height)
+                    .glassEffect(.clear, in: Capsule())
+                    .offset(x: real.minX, y: real.minY)
+                // Filtre bleu AU-DESSUS du verre (aligné exactement sur les icônes blanches), étiré comme la goutte :
+                // la déformation vient du rapport largeur/hauteur de la bulle, pas de la lentille.
+                bubbleTintedIcons(axis, slot: slot, size: size)
+                    .scaleEffect(x: axis.vertical ? crossScale : alongScale, y: axis.vertical ? alongScale : crossScale,
+                                 anchor: axis.vertical
+                                    ? UnitPoint(x: 0.5, y: rect.midX / max(1, size.height))
+                                    : UnitPoint(x: rect.midX / max(1, size.width), y: 0.5))
+                    .mask(alignment: .topLeading) {
+                        Capsule().frame(width: real.width, height: real.height).offset(x: real.minX, y: real.minY)
+                    }
+            }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
+    /// Bulle « goutte » : volume à peu près conservé (étirée = plus basse, comprimée = plus haute).
+    /// La bulle dépasse un peu de la barre / de sa case (valeurs communes à tous les calculs de la bulle).
+    private static let bubbleExtraWidth: CGFloat = 30
+    private static let bubbleExtraHeight: CGFloat = 10
+
+    /// Rectangle en coordonnées abstraites : x = le long de la barre, y = en travers.
+    private func bubbleRect(cross height: CGFloat) -> CGRect {
+        let width = max(1, bubbleR - bubbleL)
+        let rest = bubbleSlot + Self.bubbleExtraWidth
+        let squash = min(1.1, max(0.68, sqrt(rest / width)))
+        let h = (height + Self.bubbleExtraHeight) * squash // dépasse un peu de la barre : le verre ne déforme plus les bords des icônes
+        return CGRect(x: bubbleL, y: (height - h) / 2, width: width, height: h)
+    }
+
+    /// Bords visés : au repos, l'icône active ; pendant le glissement, la bulle reste ancrée et s'étire vers le doigt.
+    private func bubbleTargets() -> (l: CGFloat, r: CGFloat) {
+        let w = bubbleSlot + Self.bubbleExtraWidth
+        let index = menuDrag?.anchor ?? (Tab.allCases.firstIndex(of: selectedTab) ?? 0)
+        let c = bubbleSlot * (CGFloat(index) + 0.5)
+        guard let d = menuDrag else { return (c - w / 2, c + w / 2) }
+        let pull = (d.x - c) * 0.85
+        return (min(c - w / 2, c + pull - w / 2), max(c + w / 2, c + pull + w / 2))
+    }
+
+    /// Ressorts indépendants par bord : le bord avant file, le bord arrière traîne puis rattrape en rebondissant
+    /// (effet élastique / visqueux) ; ralenti avec le debug du menu.
+    private func runBubbleSimulation() {
+        bubbleTask?.cancel()
+        bubbleTask = Task { @MainActor in
+            var last = CACurrentMediaTime()
+            var vl: CGFloat = 0, vr: CGFloat = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(8))
+                let now = CACurrentMediaTime()
+                let dt = CGFloat(min(0.05, now - last) / AppDebug.menuSlowdown); last = now
+                let t = bubbleTargets()
+                let forward = (t.l + t.r) >= (bubbleL + bubbleR)
+                // Bord avant : raide ; bord arrière : mou et peu amorti.
+                func step(_ e: inout CGFloat, _ v: inout CGFloat, _ target: CGFloat, leading: Bool) {
+                    let k: CGFloat = leading ? 520 : 150, zeta: CGFloat = leading ? 0.7 : 0.38
+                    let c = 2 * zeta * sqrt(k)
+                    for _ in 0..<4 {
+                        let h = dt / 4
+                        v += (-k * (e - target) - c * v) * h
+                        e += v * h
+                    }
+                }
+                step(&bubbleL, &vl, t.l, leading: !forward)
+                step(&bubbleR, &vr, t.r, leading: forward)
+                if menuDrag == nil, abs(vl) + abs(vr) < 2, abs(bubbleL - t.l) + abs(bubbleR - t.r) < 0.6 {
+                    bubbleL = t.l; bubbleR = t.r
+                    withAnimation(.easeOut(duration: 0.25)) { bubbleOn = false }
+                    return
                 }
             }
         }
-        .frame(width: width, height: height)
     }
 
-    private func menuButton(_ tab: Tab, index: Int, itemWidth: CGFloat,
-                            containerSize: CGSize) -> some View {
-        let isSelected = selectedTab == tab
+    private func menuGlide(_ axis: MenuAxis, slot: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 8, coordinateSpace: .local)
+            .onChanged { v in
+                let count = Tab.allCases.count
+                func nearest(_ x: CGFloat) -> Int { min(count - 1, max(0, Int(x / slot))) }
+                restartCollapseDelay()
+                if menuDrag == nil {
+                    bubbleSlot = slot
+                    menuDrag = MenuDrag(anchor: nearest(axis.along(v.startLocation)), x: axis.along(v.location))
+                    if !bubbleOn {
+                        let t = bubbleTargets(); bubbleL = t.l; bubbleR = t.r
+                        withAnimation(.easeOut(duration: 0.15)) { bubbleOn = true }
+                    }
+                    AppHaptics.shared.play(.tap)
+                    runBubbleSimulation()
+                }
+                let x = min(slot * CGFloat(count), max(0, axis.along(v.location)))
+                var d = menuDrag!
+                d.x = x
+                // « Aimanté » : ne bascule qu'une fois le doigt bien dans l'icône voisine.
+                let target = nearest(x)
+                if target != d.anchor, abs(x - slot * (CGFloat(target) + 0.5)) < slot * 0.3 {
+                    d.anchor = target
+                    AppHaptics.shared.play(.selection)
+                }
+                menuDrag = d
+            }
+            .onEnded { _ in
+                guard let d = menuDrag else { return }
+                let tab = Tab.allCases[d.anchor]
+                if tab == .settings || selectedTab == .settings { select(tab) } else { withAnimation(menuAnimation) { selectedTab = tab } }
+                menuDrag = nil // la simulation referme la bulle sur l'icône, puis la fait disparaître
+            }
+    }
+
+    private func menuButton(_ tab: Tab, index: Int, axis: MenuAxis, fullLength: CGFloat,
+                            containerSize: CGSize, inBubble: Bool) -> some View {
+        let tabs = Tab.allCases
+        let count = CGFloat(tabs.count)
+        let selectedIndex = tabs.firstIndex(of: selectedTab) ?? 0
+        let isSelected = index == selectedIndex
         let isVisible = isMenuExpanded || isSelected
+        let diameter = axis.vertical ? verticalMenuWidth : collapsedDiameter
+        let cross = axis.cross(containerSize)
+        let itemSize = axis.size(along: isMenuExpanded ? fullLength / count : diameter, cross: cross)
         return Button {
             AppHaptics.shared.play(.tap)
             if isMenuExpanded {
-                selectedTab = tab
+                select(tab)
                 restartCollapseDelay()
             } else { expandMenu() }
         } label: {
@@ -466,146 +792,45 @@ struct MainTabView: View {
                 Capsule()
                     .fill(Color.primary.opacity(0.08))
                     .padding(5)
-                    .opacity(isMenuExpanded && isSelected ? 1 : 0)
-                Image(systemName: tab.icon)
-                    .font(.system(size: isMenuExpanded ? 22 : 18, weight: .semibold))
-                    .offset(y: isMenuExpanded ? -9 : 0)
-                Text(tab.title)
-                    .font(.caption2)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .padding(.horizontal, 3)
-                    .offset(y: 18)
-                    .opacity(isMenuExpanded ? 1 : 0)
+                    .opacity(isMenuExpanded && isSelected && !bubbleOn ? 1 : 0)
+                menuFace(tab, expanded: isMenuExpanded, compact: axis.vertical)
             }
-            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-            .frame(width: isMenuExpanded ? itemWidth : collapsedDiameter, height: containerSize.height)
+            .foregroundStyle(bubbleOn ? Color.primary : (isSelected ? Color.accentColor : Color.primary))
+            .animation(menuAnimation, value: isMenuExpanded)
+            .frame(width: itemSize.width, height: itemSize.height)
             .contentShape(Capsule())
             .appControlEntrance(isVisible: hasMenuAppeared, index: index + 1)
         }
         .buttonStyle(.plain)
-        .position(x: isMenuExpanded ? itemWidth * (CGFloat(index) + 0.5) : containerSize.width / 2,
-                  y: containerSize.height / 2)
-        .opacity(isVisible ? 1 : 0)
-        .zIndex(isSelected ? 1 : 0)
+        .modifier(MenuItemMotion(progress: menuProgress, index: index, selected: selectedIndex,
+                                 count: tabs.count, fullWidth: fullLength, diameter: diameter,
+                                 height: cross, vertical: axis.vertical))
+        .zIndex(Double(tabs.count - abs(index - selectedIndex)))
         .allowsHitTesting(isVisible)
         .accessibilityHidden(!isVisible)
         .accessibilityLabel(isMenuExpanded ? tab.title : "\(CircuitL10n.text("Menu")), \(tab.title)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func verticalMenuSurface(width: CGFloat, height: CGFloat,
-                                     isVertical: Bool = false) -> some View {
-        Group {
-            if #available(iOS 26.0, *) {
-                verticalMenuContents(width: width, height: height, isVertical: isVertical)
-                    .glassEffect(isVertical ? .clear.interactive() : .regular.interactive(), in: Capsule())
-            } else {
-                verticalMenuContents(width: width, height: height, isVertical: isVertical)
-                    .background(.regularMaterial, in: Capsule())
-            }
-        }
-        .background {
-            AppMenuOutsideInteractionObserver(isEnabled: isMenuExpanded, onOutsideInteraction: collapseMenu)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+    /// Change d'onglet ; l'ouverture et la fermeture des Réglages s'animent (zoom depuis / vers le bouton du menu).
+    private func select(_ tab: Tab) {
+        guard tab != selectedTab else { return }
+        selectedTab = tab
+    }
+    /// Monte le panneau (réduit derrière le bouton), puis l'anime ; à la fermeture, l'anime puis le démonte.
+    private func setSettingsPresented(_ on: Bool) {
+        let animation: Animation? = reduceMotion ? nil : Self.settingsAnimation
+        if on {
+            settingsMounted = true
+            Task { @MainActor in withAnimation(animation) { settingsShown = true } }
+        } else if settingsMounted {
+            withAnimation(animation) { settingsShown = false } completion: { if !settingsShown { settingsMounted = false } }
         }
     }
-
-    private func verticalMenuContents(width: CGFloat, height: CGFloat,
-                                      isVertical: Bool) -> some View {
-        GeometryReader { geometry in
-            if isVertical && isMenuExpanded && height < 44 * CGFloat(Tab.allCases.count) {
-                ScrollView(.vertical) {
-                    verticalMenuItems(size: CGSize(width: width, height: expandedHeight * CGFloat(Tab.allCases.count)),
-                                      isVertical: true)
-                }
-                .appScrollHaptics(axis: .vertical)
-                .scrollIndicators(.hidden)
-            } else {
-                verticalMenuItems(size: geometry.size, isVertical: isVertical)
-            }
-        }
-        .frame(width: width, height: height)
-        .clipShape(Capsule())
-    }
-
-    private func verticalMenuItems(size: CGSize, isVertical: Bool) -> some View {
-        let tabs = Tab.allCases
-        let itemWidth = isVertical ? size.width : size.width / CGFloat(tabs.count)
-        let inset: CGFloat = isVertical && isMenuExpanded ? verticalMenuPadding : 0
-        let rowHeight = (size.height - 2 * inset) / CGFloat(tabs.count)
-        let selectedIndex = tabs.firstIndex(of: selectedTab) ?? 0
-        return ZStack {
-            if isVertical {
-                Capsule()
-                    .fill(Color.black.opacity(0.88))
-                    .frame(width: max(0, size.width - 4), height: rowHeight + 6)
-                    .position(x: size.width / 2, y: inset + rowHeight * (CGFloat(selectedIndex) + 0.5))
-                    .opacity(isMenuExpanded ? 1 : 0)
-                    .animation(menuAnimation, value: selectedTab)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-            ForEach(Array(tabs.enumerated()), id: \.element) { index, tab in
-                verticalMenuButton(tab, index: index, itemWidth: itemWidth,
-                                   containerSize: size, isVertical: isVertical)
-            }
-        }
-        .frame(width: size.width, height: size.height)
-    }
-
-    private func verticalMenuButton(_ tab: Tab, index: Int, itemWidth: CGFloat,
-                                    containerSize: CGSize, isVertical: Bool) -> some View {
-        let isSelected = selectedTab == tab
-        let isVisible = isMenuExpanded || isSelected
-        let verticalInset: CGFloat = isVertical && isMenuExpanded ? verticalMenuPadding : 0
-        let itemHeight = isVertical && isMenuExpanded
-            ? (containerSize.height - 2 * verticalInset) / CGFloat(Tab.allCases.count) : containerSize.height
-        return Button {
-            AppHaptics.shared.play(.tap)
-            if isMenuExpanded {
-                selectedTab = tab
-                restartCollapseDelay()
-            } else { expandMenu() }
-        } label: {
-            ZStack {
-                if !isVertical {
-                    Capsule().fill(Color.primary.opacity(0.08)).padding(5)
-                        .opacity(isMenuExpanded && isSelected ? 1 : 0)
-                }
-                if isVertical {
-                    Image(systemName: tab.icon).symbolVariant(.fill)
-                        .font(.system(size: 18, weight: .regular))
-                } else {
-                    Image(systemName: tab.icon)
-                        .font(.system(size: isMenuExpanded ? 22 : 18, weight: .semibold))
-                        .offset(y: isMenuExpanded ? -9 : 0)
-                }
-                if !isVertical {
-                    Text(tab.title).font(.caption2).lineLimit(1).minimumScaleFactor(0.8)
-                        .padding(.horizontal, 3).offset(y: 18).opacity(isMenuExpanded ? 1 : 0)
-                }
-            }
-            .foregroundStyle(isVertical ? Color.white : (isSelected ? Color.accentColor : Color.primary))
-            .frame(width: isMenuExpanded ? itemWidth : (isVertical ? containerSize.width : collapsedDiameter),
-                   height: itemHeight)
-            .contentShape(Capsule())
-            .appControlEntrance(isVisible: hasMenuAppeared, index: index + 1)
-        }
-        .buttonStyle(.plain)
-        .position(x: isMenuExpanded && !isVertical ? itemWidth * (CGFloat(index) + 0.5) : containerSize.width / 2,
-                  y: isMenuExpanded && isVertical ? verticalInset + itemHeight * (CGFloat(index) + 0.5) : containerSize.height / 2)
-        .opacity(isVisible ? 1 : 0)
-        .zIndex(isSelected ? 1 : 0)
-        .allowsHitTesting(isVisible)
-        .accessibilityHidden(!isVisible)
-        .accessibilityLabel(isMenuExpanded ? tab.title : "\(CircuitL10n.text("Menu")), \(tab.title)")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
+    private static let settingsAnimation = Animation.spring(response: 0.55, dampingFraction: 0.68)
 
     private func expandMenu() {
-        withAnimation(menuAnimation) { isMenuExpanded = true }
+        withAnimation(menuAnimation) { isMenuExpanded = true; menuProgress = 1 }
         restartCollapseDelay()
     }
     private func collapseMenu() {
@@ -614,7 +839,7 @@ struct MainTabView: View {
             menuInteractions.requestCollapse()
             return
         }
-        withAnimation(menuAnimation) { isMenuExpanded = false }
+        withAnimation(menuAnimation) { isMenuExpanded = false; menuProgress = 0 }
         inactivityID = UUID()
     }
     private func restartCollapseDelay() { inactivityID = UUID() }
@@ -622,9 +847,32 @@ struct MainTabView: View {
 
 @available(iOS 27.1, *)
 private struct AppAdaptiveTabBarHost<Content: View>: View {
-    @Environment(\.toolbarVerticalEdge) private var verticalEdge
-    let content: (HorizontalEdge?) -> Content
-    var body: some View { content(verticalEdge) }
+    @Environment(\.toolbarVerticalEdge) private var systemEdge
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    let content: (_ edge: HorizontalEdge?, _ usesSystemBar: Bool) -> Content
+    var body: some View {
+        let isWidePad = UIDevice.current.userInterfaceIdiom == .pad && sizeClass == .regular
+        let edge = systemEdge ?? (isWidePad ? .trailing : nil)
+        content(edge, systemEdge != nil).environment(\.appVerticalEdge, edge)
+    }
+}
+
+/// Réserve la colonne du rail iPad dans la zone sûre de toute la fenêtre, comme le fait la barre latérale du Duo.
+private struct AppTrailingSafeArea: UIViewRepresentable {
+    let inset: CGFloat
+    final class Probe: UIView {
+        var inset: CGFloat = 0
+        override func didMoveToWindow() { super.didMoveToWindow(); apply() }
+        func apply() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let root = window?.rootViewController,
+                      root.additionalSafeAreaInsets.right != inset else { return }
+                root.additionalSafeAreaInsets.right = inset
+            }
+        }
+    }
+    func makeUIView(context: Context) -> Probe { Probe() }
+    func updateUIView(_ view: Probe, context: Context) { view.inset = inset; view.apply() }
 }
 
 // Hébergement interactif dans le contrôleur racine, en coordonnées fenêtre.
@@ -869,4 +1117,47 @@ private final class AppMenuTouchObserver: UIGestureRecognizer {
 
 #Preview {
     MainTabView().environment(F1Selection())
+}
+
+
+/// Transpose la barre : « along » suit sa longueur, « cross » son épaisseur.
+private struct MenuAxis {
+    let vertical: Bool
+    func along(_ s: CGSize) -> CGFloat { vertical ? s.height : s.width }
+    func cross(_ s: CGSize) -> CGFloat { vertical ? s.width : s.height }
+    func along(_ p: CGPoint) -> CGFloat { vertical ? p.y : p.x }
+    func size(along a: CGFloat, cross c: CGFloat) -> CGSize { vertical ? CGSize(width: c, height: a) : CGSize(width: a, height: c) }
+    func point(along a: CGFloat, cross c: CGFloat) -> CGPoint { vertical ? CGPoint(x: c, y: a) : CGPoint(x: a, y: c) }
+    /// Rectangle abstrait (x = along, y = cross) → rectangle d'écran.
+    func real(_ r: CGRect) -> CGRect { vertical ? CGRect(x: r.minY, y: r.minX, width: r.height, height: r.width) : r }
+}
+
+/// Position et opacité d'une icône dérivées d'une seule progression animée (0 = bulle, 1 = barre).
+/// L'icône sélectionnée glisse avec la bulle ; les autres la suivent avec un léger retard
+/// et ne deviennent visibles qu'une fois dégagées à ~80 % de l'icône qui les précède.
+private struct MenuItemMotion: ViewModifier, Animatable {
+    var progress: CGFloat
+    let index: Int, selected: Int, count: Int
+    let fullWidth: CGFloat, diameter: CGFloat, height: CGFloat
+    var vertical = false
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+    private func place(_ i: Int) -> CGFloat {
+        let width = diameter + (fullWidth - diameter) * progress
+        let delay = 0.06 * CGFloat(abs(i - selected))
+        let p = min(1, max(0, (progress - delay) / (1 - delay)))
+        let bubble = width - diameter / 2
+        return bubble + (width / CGFloat(count) * (CGFloat(i) + 0.5) - bubble) * p
+    }
+    func body(content: Content) -> some View {
+        let x = place(index)
+        let front = index + (selected > index ? 1 : -1)
+        let clear = min(1, max(0, Double(abs(x - place(front)) / (0.8 * diameter))))
+        // Aussi masquée tant que la barre est quasi fermée : aucune superposition au début/à la fin.
+        let late = min(1, max(0, (Double(progress) - 0.12) / 0.4))
+        let opacity = index == selected ? 1 : clear * late * late
+        return content.position(vertical ? CGPoint(x: height / 2, y: x) : CGPoint(x: x, y: height / 2)).opacity(opacity).brightness(-(1 - opacity) * 0.6)
+    }
 }

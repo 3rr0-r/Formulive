@@ -155,7 +155,7 @@ final class M3DStartingGrid {
             copied.components.set(ModelSortGroupComponent(group: group,order: 50))
             root.addChild(copied); finish = (original,copied)
         }
-        focus = map(local: SIMD3<Float>(bridge.poleX,0,0)).translation
+        focus = map(local: SIMD3<Float>(bridge.poleX,0,0),onGrid: true).translation
         alpha = 0; approachTime = 0; approachFrom = nil; approachDestination = nil
         CircuitPerformanceDiagnostics.shared.log("GRID revision=original-controller-v1 cars=\(cars.count) legacyCamera=true legacyCompare=true legacyCards=true")
     }
@@ -170,15 +170,37 @@ final class M3DStartingGrid {
         detachScene(); bridge = nil; loop = nil; focus = nil
     }
     func stop() { clear() }
+    /// Hauteur des roues au-dessus du terrain : sur le ruban par défaut, posées sur le sol de piste réel sinon.
+    var surfaceLift: Float = 0.68
+    /// Places relevées sur la vraie piste (M3DTrackGround) ; vide : disposition d'origine.
+    var slots: [SIMD2<Float>] = []
+    /// Position en x de la scène d'origine, en longueurs de voiture, de la place k (0 = P1) : voir gridPosition().
+    private static func sourceRow(_ k: Int) -> Float { Float(k + 1) * 1.1 - (k % 2 == 1 ? 0.65 : 0) }
+    /// Mètres au-delà de la distance de départ pour une abscisse d'origine : interpolé entre les places réelles.
+    static func ahead(_ u: Float, slots: [SIMD2<Float>]) -> Float {
+        var k = 0
+        while k < slots.count - 2 && u > sourceRow(k + 1) { k += 1 }
+        var a = k, b = k + 1
+        // Avant P1 et après la dernière place : la pente moyenne d'une rangée.
+        if u < sourceRow(0) { a = 0; b = 2 } else if u > sourceRow(slots.count - 1) { a = slots.count - 3; b = slots.count - 1 }
+        let t = (u - sourceRow(a)) / (sourceRow(b) - sourceRow(a))
+        return slots[a].x + (slots[b].x - slots[a].x) * t
+    }
     private var scale: Float { guard let bridge else { return 1 }; return bridge.physicalCarLength/max(0.001,bridge.carLength) }
-    private func map(local p: SIMD3<Float>,smoothHeight: Bool = false) -> Transform {
+    /// `onGrid` : voiture ou projecteur, rangé du côté réel de sa place. La caméra garde son côté.
+    private func map(local p: SIMD3<Float>,smoothHeight: Bool = false,onGrid: Bool = false) -> Transform {
         guard let bridge, let loop, let environment else { return Transform() }
-        let distance = start-direction*(8+(p.x-bridge.poleX)*scale)
+        let real = slots.count > 2
+        let distance = real ? start+direction*Self.ahead(p.x/max(0.001,bridge.carLength),slots: slots)
+            : start-direction*(8+(p.x-bridge.poleX)*scale)
         var point = loop.point(at: distance)
         var behind = -direction*(loop.point(at: distance+6)-loop.point(at: distance-6)); behind.y = 0
         let xAxis = simd_length_squared(behind)>0.00001 ? simd_normalize(behind) : SIMD3<Float>(1,0,0)
         let up = SIMD3<Float>(0,1,0), zAxis = simd_cross(xAxis,up)
-        point += zAxis*(p.z*scale)
+        var lateral = p.z*scale
+        // La scène d'origine met P1 à droite (z négatif) : chaque côté reçoit celui de sa place réelle.
+        if real && onGrid && abs(lateral) > 0.5 { lateral = (p.z < 0 ? 1 : -1)*slots[0].y }
+        point += zAxis*lateral
         var ground: Float = 0
         if terrain {
             if smoothHeight {
@@ -190,7 +212,7 @@ final class M3DStartingGrid {
                 ground /= weight
             } else { ground = environment.terrain.height(east: point.x,north: -point.z) }
         }
-        point.y = ground+0.68+(p.y+bridge.carHeight/2)*scale
+        point.y = ground+surfaceLift+(p.y+bridge.carHeight/2)*scale
         var result = Transform(); result.translation = point
         result.rotation = simd_quatf(simd_float3x3(columns: (xAxis,up,zAxis)))
         return result
@@ -205,7 +227,7 @@ final class M3DStartingGrid {
     }
     private func projectSource(_ source: Entity) -> Transform {
         let local = Transform(matrix: source.transformMatrix(relativeTo: sourceRoot))
-        var result = map(local: local.translation)
+        var result = map(local: local.translation,onGrid: true)
         result.rotation = result.rotation*local.rotation
         result.scale = local.scale*SIMD3<Float>(repeating: scale)
         return result

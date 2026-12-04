@@ -6,7 +6,7 @@ import CryptoKit
 
 extension CircuitView {
     var selectedSessionIsLive: Bool {
-        selectedCircuitSession?.isLive(at: Date()) ?? false
+        selectedCircuitSession.map { isSessionLive($0, at: Date()) } ?? false
     }
 
     func availableSessionEnd(_ session: CircuitSessionOption, at now: Date) -> Date {
@@ -64,7 +64,7 @@ extension CircuitView {
     func sessionTimelineReachesLive(at now: Date) -> Bool {
         guard selectedSessionIsLive, isSessionPlaying, let target = playbackDate,
               let live = livePlaybackDate(at: now) else { return false }
-        return target >= live
+        return isAtUserLive(target, live: live)
     }
 
     var sessionShowsReturnToLive: Bool {
@@ -163,9 +163,10 @@ extension CircuitView {
 
     @ViewBuilder
     func boundedSessionControlRail(in size: CGSize, height: CGFloat, bounds: ClosedRange<CGFloat>) -> some View {
-        let extraLiveHeight: CGFloat = sessionShowsReturnToLive ? 54 : 0
+        let extraLiveHeight: CGFloat = sessionShowsReturnToLive ? 54 : 0 // bouton « Return to live »
         let sceneModeHeight: CGFloat = circuit3DIsAvailable ? 54 : 0
-        let sliderHeight = min(240, max(32, height - 272 - extraLiveHeight - sceneModeHeight))
+        // La frise n'occupe que 80 % de `sliderHeight` : elle cède toute la place de la pastille, même plafonnée à 240.
+        let sliderHeight = max(32, min(240, height - 272 - sceneModeHeight) - extraLiveHeight / 0.8)
         if activeSessionPanel == .media && height < 304 + extraLiveHeight + sceneModeHeight {
             // On short screens the controls scroll inside their own column,
             // never enlarging the scene or covering the bottom filter.
@@ -199,11 +200,14 @@ extension CircuitView {
                         withAnimation(.easeInOut(duration: 0.25)) { activeSessionPanel = .media }
                     }
                 }
+                if sessionShowsReturnToLive {
+                    returnToLiveButton(bounds: bounds)
+                }
                 if activeSessionPanel == .media {
                     // Only the transport rail refreshes its elapsed time and
                     // slider. The large viewport keeps stable replay anchors.
                     TimelineView(.animation(minimumInterval: 0.2,
-                        paused: scenePhase != .active || !isSessionPlaying)) { timeline in
+                        paused: scenePhase == .background || !isSessionPlaying)) { timeline in
                         sessionMediaPanel(height: sliderHeight, bounds: bounds, at: timeline.date)
                     }
                         .transition(.opacity)
@@ -270,6 +274,23 @@ extension CircuitView {
         .frame(width: 44, alignment: .topTrailing)
     }
 
+    /// Pastille rouge de la barre de droite : visible dès que le lecteur n'est pas sur le direct.
+    /// Appui : retour au direct. Appui long : l'heure affichée au début de l'appui devient le direct.
+    func returnToLiveButton(bounds: ClosedRange<CGFloat>?) -> some View {
+        CircuitReturnToLiveButton(
+            cursor: { visiblePlaybackDate(at: $0) },
+            onTap: { returnToSessionLive() },
+            onHold: { cursor, pressedAt in setSessionLiveDelay(cursor: cursor, pressedAt: pressedAt) })
+            .modifier(CircuitWholeCommandVisibility(bounds: bounds))
+    }
+
+    func setSessionLiveDelay(cursor: Date, pressedAt: Date) {
+        guard selectedSessionIsLive, replayDataEnd != nil else { return }
+        // Un hold au bord du direct (ou devant) remet le retard à zéro.
+        liveVideoDelay = max(0, pressedAt.timeIntervalSince(cursor) - feedDelay)
+        returnToSessionLive()
+    }
+
     func sessionMediaPanel(height: CGFloat, bounds: ClosedRange<CGFloat>, at now: Date) -> some View {
         VStack(spacing: 10) {
             sessionIconButton(isSessionPlaying ? "pause.fill" : "play.fill",
@@ -277,11 +298,6 @@ extension CircuitView {
                 toggleSessionPlayback()
             }
             .disabled(loadedSessionTimelineBounds == nil || isLoadingCars)
-
-            if sessionShowsReturnToLive {
-                sessionIconButton("record.circle", label: "Return to live", tint: .red,
-                                  bounds: bounds) { returnToSessionLive() }
-            }
 
             Group {
                 if isSpeedEditorOpen {
@@ -357,7 +373,7 @@ extension CircuitView {
         hasPlaybackInteraction = true
         followsSessionLive = false
         if seconds > 0, selectedSessionIsLive, isSessionPlaying,
-           let live = livePlaybackDate(at: now), target >= live {
+           let live = livePlaybackDate(at: now), isAtUserLive(target, live: live) {
             followsSessionLive = true
             playbackSpeed = 1
             playbackDate = live
@@ -406,4 +422,50 @@ extension CircuitView {
         refreshReplayPresentation()
     }
 
+}
+
+/// L'instant et le curseur sont relevés quand le doigt se pose, pas quand l'appui long est reconnu.
+struct CircuitReturnToLiveButton: View {
+    let cursor: (Date) -> Date?
+    let onTap: () -> Void
+    let onHold: (_ cursor: Date, _ pressedAt: Date) -> Void
+    @State private var press: (cursor: Date, date: Date)?
+    @State private var held = false
+    @State private var pressing = false
+
+    var body: some View {
+        Image(systemName: "circle.fill")
+            .font(.system(size: 18, weight: .semibold))
+            .foregroundStyle(.red)
+            .frame(width: 44, height: 44)
+            .modifier(CircuitControlGlass(shape: Circle()))
+            .contentShape(Circle())
+            .scaleEffect(pressing ? 1.18 : 1)
+            .animation(.easeOut(duration: 0.2), value: pressing)
+            .onTapGesture {
+                guard !held else { return }
+                AppHaptics.shared.play(.tap)
+                onTap()
+            }
+            .onLongPressGesture(minimumDuration: 0.6, maximumDistance: 30) {
+                guard let press else { return }
+                held = true
+                AppHaptics.shared.play(.snap)
+                onHold(press.cursor, press.date)
+            } onPressingChanged: { active in
+                pressing = active
+                guard active else { return }
+                held = false
+                let now = Date()
+                press = cursor(now).map { ($0, now) }
+            }
+            .accessibilityElement()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(CircuitL10n.text("Return to live"))
+            .accessibilityAction { onTap() }
+            .accessibilityAction(named: Text(verbatim: CircuitL10n.text("Set as live time"))) {
+                let now = Date()
+                if let value = cursor(now) { onHold(value, now) }
+            }
+    }
 }

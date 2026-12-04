@@ -1,9 +1,36 @@
 import Foundation
 
+import SwiftUI
+
+/// Vrai quand le panneau Réglages recouvre la page : les défilements automatiques s'arrêtent.
+private struct AppSettingsPresentedKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var appSettingsPresented: Bool {
+        get { self[AppSettingsPresentedKey.self] }
+        set { self[AppSettingsPresentedKey.self] = newValue }
+    }
+}
+
 nonisolated enum AppPreferenceKey {
     static let language = "appLanguage"
     static let distance = "appDistanceUnit"
     static let temperature = "appTemperatureUnit"
+    static let timeZone = "appTimeZone"
+    static let lowAnimation = "appLowAnimation"
+    static let analysisBlur = "appAnalysisBackgroundBlur"
+}
+
+/// Fuseau choisi pour les heures affichées : « auto » suit l'appareil, sinon un identifiant IANA.
+nonisolated enum AppTimeZone {
+    static let automatic = "auto"
+    static var current: TimeZone {
+        let id = UserDefaults.standard.string(forKey: AppPreferenceKey.timeZone) ?? automatic
+        return id == automatic ? .autoupdatingCurrent : (TimeZone(identifier: id) ?? .autoupdatingCurrent)
+    }
+    /// Un `Date.FormatStyle` de base réglé sur le fuseau choisi.
+    static var dateTime: Date.FormatStyle { Date.FormatStyle(timeZone: current) }
+    /// Calendrier de l'app : celui de l'appareil, réglé sur le fuseau choisi.
+    static var calendar: Calendar { var c = Calendar.autoupdatingCurrent; c.timeZone = current; return c }
 }
 
 nonisolated enum AppDistanceUnit: String, CaseIterable, Identifiable {

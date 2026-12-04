@@ -1,0 +1,17 @@
+//
+//  ServerKeysLocal.swift — clés du serveur, hors dépôt (Formulive/.gitignore).
+//  Modèle : ServerKeysLocal.swift.example
+//
+
+import Foundation
+
+extension AppServerConfig {
+    static let spkiPins: [String] = []
+    static let minimumPins = 2
+    static let envelopeKeys: [ServerEnvelopeKey] = [
+        // ServerEnvelopeKey(kid: "<kid>", publicKey: Data(base64URL: "<clé X25519 publique>") ?? Data()),
+    ]
+    static let signingKeys: [Data] = [
+        // Data(base64URL: "<clé Ed25519 publique>") ?? Data(),
+    ]
+}

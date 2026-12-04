@@ -19,7 +19,7 @@ struct CircuitLoadingIndicator: View {
         ZStack {
             if isLoading {
                 ThinkingOrb(state: phase == .downloading ? .searching : .solving, size: diameter < 32 ? .px20 : .px64,
-                    theme: .dark, paused: scenePhase != .active, displaySize: Double(diameter))
+                    theme: .dark, paused: scenePhase == .background, displaySize: Double(diameter))
                     .modifier(CircuitOrbFadeIn())
                     .transition(.opacity)
             }
@@ -70,8 +70,11 @@ final class CircuitSwitchPresentation {
     var targetID: String?
     var exitStartedAt: Date?
     var isLoading = false
+    /// Fond du circuit visé : téléchargé et préparé pendant l'effacement du précédent.
+    @ObservationIgnored var background: Task<CircuitPreparedMap, Error>?
 
     func reset() {
+        background = nil
         targetID = nil
         exitStartedAt = nil
         isLoading = false

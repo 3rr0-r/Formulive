@@ -34,9 +34,11 @@ struct CircuitFactsRecord: Decodable {
     let driverWinTotals: [CircuitFactsWinTotal]?
     let constructorWinTotals: [CircuitFactsWinTotal]?
     let currentLayoutID: String?
+    let latitude: Double?
+    let longitude: Double?
 
     enum CodingKeys: String, CodingKey {
-        case event, circuit, city, country, direction, turns
+        case event, circuit, city, country, direction, turns, latitude, longitude
         case fullName = "circuit_full_name"
         case circuitID = "circuit_id"
         case jolpicaID = "jolpica_circuit_id"
@@ -417,6 +419,23 @@ enum CircuitFactsLoader {
             ])
         }
         return collection
+    }
+
+    /// Circuit du GP en cours ou du plus récent : dernière course dont le week-end a commencé (J-3).
+    static func latestRound(in circuits: [FIACircuit], now: Date = .now) -> FIACircuit? {
+        guard let collection = try? load() else { return nil }
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.dateFormat = "yyyy-MM-dd"
+        return circuits
+            .filter { $0.metadata.year == collection.season }
+            .compactMap { circuit -> (FIACircuit, Date)? in
+                guard let raw = matching(circuit, in: collection)?.raceDate2026,
+                      let date = parser.date(from: raw), date.addingTimeInterval(-3 * 86_400) <= now
+                else { return nil }
+                return (circuit, date)
+            }
+            .max { $0.1 < $1.1 }?.0
     }
 
     static func matching(_ circuit: FIACircuit,

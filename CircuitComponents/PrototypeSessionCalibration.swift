@@ -20,7 +20,7 @@ actor PrototypeSessionCalibration {
                  onProvisional: @Sendable (CircuitCalibrationRecord.Transform) -> Void = { _ in }) async throws -> CircuitCalibrationRecord.Transform {
         let source = await CircuitLocalHTTP.shared.calibrationSourceIdentity(network: network)
         let identity: [String: Any] = ["version": 2,"trackLengthMeters": trackLengthMeters,"session": session.id,
-            "openF1": AppServerConfig.openF1BaseURL,"archives": AppServerConfig.archivesBaseURL,
+            "archives": AppServerConfig.archivesBaseURL,
             "source": source,"target": target.map { [$0.x,$0.y] }]
         let bytes = try JSONSerialization.data(withJSONObject: identity,options: [.sortedKeys])
         let key = SHA256.hash(data: bytes).map { String(format: "%02x",$0) }.joined()
@@ -34,7 +34,9 @@ actor PrototypeSessionCalibration {
         if let stored=cache[key] {
             let transform=CircuitCalibrationRecord.Transform(matrix: stored.matrix,translation: stored.translation)
             if transform.isUsable {
+                #if DEBUG
                 print("Prototype calibration: exact session cache session=\(session.id) geometry=\(key.prefix(12))")
+                #endif
                 return transform
             }
         }
@@ -50,7 +52,9 @@ actor PrototypeSessionCalibration {
                     try FileManager.default.createDirectory(at: folder,withIntermediateDirectories: true)
                     try JSONEncoder().encode(stored).write(to: path,options: .atomic)
                     cache[key]=stored
+                    #if DEBUG
                     print("Prototype calibration: HTTP server ready session=\(session.id)")
+                    #endif
                     return CircuitCalibrationRecord.Transform(matrix: stored.matrix,translation: stored.translation)
                 }
             } catch {
@@ -124,7 +128,10 @@ actor PrototypeSessionCalibration {
                 let reason = reply?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let detail = reason.flatMap { $0.isEmpty ? nil : String($0.prefix(400)) }
                     ?? "Le serveur de calibration n'a pas fourni de motif."
-                print("[CircuitCalibrationFailure] session=\(session) HTTP=\(http.statusCode) phase=\(job == nil ? "submit" : "poll") reason=\(detail)")
+                #if DEBUG
+                print("[CircuitCalibrationFailure] session=\(session) HTTP=\(http.statusCode) phase=\(job == nil ? "submit" : "poll") reason=\(detail) body=\(String(decoding: data.prefix(300), as: UTF8.self))")
+                try? "session=\(session) HTTP=\(http.statusCode) url=\(http.url?.absoluteString ?? "") body=\(String(decoding: data.prefix(400), as: UTF8.self))\n".write(toFile: "/tmp/formulive_calibration_failure.txt", atomically: true, encoding: .utf8)
+                #endif
                 throw CircuitLocationError.message(
                     "Calibration session \(session) — HTTP \(http.statusCode) : \(detail)")
             }

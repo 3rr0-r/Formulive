@@ -409,6 +409,14 @@ struct TrackGeometrySampler {
         return (bestIndex, bestT, bestTangent)
     }
 
+    /// Point de la piste le plus proche : position réelle d'un repère dont les données donnent seulement l'endroit du libellé.
+    func nearestPoint(to point: CGPoint) -> CGPoint {
+        guard points.count >= 2 else { return point }
+        let s = nearestSegment(to: point)
+        let a = points[s.index], b = points[s.index + 1]
+        return CGPoint(x: a.x + (b.x - a.x) * s.t, y: a.y + (b.y - a.y) * s.t)
+    }
+
     func nearestTangent(to point: CGPoint) -> CGVector {
         nearestSegment(to: point).tangent
     }

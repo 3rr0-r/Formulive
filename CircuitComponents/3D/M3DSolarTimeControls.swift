@@ -114,6 +114,7 @@ struct M3DSolarTimeControls: View {
     let referenceDate: () -> Date
     let dismiss: () -> Void
     @State private var location: M3DSolarLocation?
+    @AppStorage("circuitBuildingsHideTrack") private var buildingsHideTrack = true
 
     private func text(_ key: String) -> String { CircuitL10n.text(key) }
     private var manual: Binding<Bool> {
@@ -124,51 +125,45 @@ struct M3DSolarTimeControls: View {
     }
     private var timeControlsEnabled: Bool { isEnabled || clock.weather.layer != .none }
     var body: some View {
-        ScrollView {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(M3DWeatherText.text("Lighting and weather")).font(.headline)
-                Spacer()
-                Button(action: dismiss) { Image(systemName: "xmark.circle.fill").font(.title3) }
+                Toggle(text("Realistic sunlight"), isOn: $isEnabled).font(.headline)
+                Button(action: dismiss) { Image(systemName: "xmark.circle.fill").font(.title2) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
                     .accessibilityLabel(text("Close"))
             }
-            Toggle(text("Realistic sunlight"), isOn: $isEnabled)
+            Toggle(text("Buildings hide the track"), isOn: $buildingsHideTrack).font(.subheadline)
             M3DWeatherControls(state: clock.weather)
-            Divider()
-            Picker(M3DWeatherText.text("Shared time"), selection: manual) {
-                Text(text("Automatic time")).tag(false)
-                Text(text("Custom time")).tag(true)
-            }.pickerStyle(.segmented).disabled(!timeControlsEnabled)
-            VStack(spacing: 10) {
-                HStack {
-                    Label(M3DWeatherText.text("Shared time"), systemImage: "clock")
+            // Bandeau horaire : heure en grand, curseur jour/nuit, raccourcis.
+            VStack(spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(verbatim: M3DSolarClock.timeLabel(clock.minutes))
+                        .font(.system(size: 34, weight: .semibold, design: .rounded)).monospacedDigit()
                     Spacer()
-                    Text(verbatim: M3DSolarClock.timeLabel(clock.minutes)).monospacedDigit()
-                }.font(.subheadline)
-                Slider(value: sliderValue, in: 0...1439, step: 1, onEditingChanged: clock.editing)
-                    .accessibilityLabel(M3DWeatherText.text("Shared time"))
-                    .accessibilityValue(M3DSolarClock.timeLabel(clock.minutes))
+                    Text(verbatim: clock.zoneLabel).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 10) {
+                    Image(systemName: "moon.stars.fill")
+                    Slider(value: sliderValue, in: 0...1439, step: 1, onEditingChanged: clock.editing)
+                        .accessibilityLabel(M3DWeatherText.text("Shared time"))
+                        .accessibilityValue(M3DSolarClock.timeLabel(clock.minutes))
+                    Image(systemName: "sun.max.fill")
+                }.font(.footnote).foregroundStyle(.secondary)
                 HStack {
-                    Text("00:00"); Spacer(); Text("12:00"); Spacer(); Text("23:59")
-                }.font(.caption).foregroundStyle(.secondary)
+                    Picker(M3DWeatherText.text("Shared time"), selection: manual) {
+                        Text(text("Automatic time")).tag(false)
+                        Text(text("Custom time")).tag(true)
+                    }.pickerStyle(.segmented)
+                    Button(text("Solar noon")) {
+                        if let location { clock.chooseNoon(reference: referenceDate(), location: location) }
+                    }.buttonStyle(.bordered).disabled(location == nil)
+                }
             }.disabled(!timeControlsEnabled)
-            HStack {
-                Button(text("Solar noon")) {
-                    if let location { clock.chooseNoon(reference: referenceDate(), location: location) }
-                }.disabled(!timeControlsEnabled || location == nil)
-                Spacer()
-                Button(text("Automatic time")) {
-                    clock.setManual(false, reference: referenceDate())
-                    clock.prepare(reference: referenceDate())
-                }.disabled(!timeControlsEnabled || !clock.isManual)
-            }.font(.subheadline)
-            Text(verbatim: clock.zoneLabel).font(.caption.monospaced()).foregroundStyle(.secondary)
             Text(M3DWeatherText.text("The selected time controls sunlight and weather. Replay time is unchanged."))
                 .font(.caption).foregroundStyle(.secondary)
         }
-        .padding(18)
-        }
-        .frame(width: 310,height: min(650,UIScreen.main.bounds.height-160))
+        .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 12)
+        .frame(maxHeight: .infinity, alignment: .top)
         .onAppear { clock.prepare(reference: referenceDate()) }
         .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
             clock.prepare(reference: referenceDate())

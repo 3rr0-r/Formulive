@@ -196,12 +196,13 @@ nonisolated struct CircuitLapCounterHistory: Sendable {
 
 struct CircuitRaceFlagOrb: View {
     let flag: CircuitRaceFlag?
+    /// Top safe-area inset of this view's own container; it only drives the island/bar choice.
+    @State private var topInset: CGFloat = 0
     var body: some View {
         GeometryReader { geometry in
             if let flag {
-                let inset = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-                    .flatMap { $0.windows }.first(where: { $0.isKeyWindow })?.safeAreaInsets.top ?? geometry.safeAreaInsets.top
-                let island = UIDevice.current.userInterfaceIdiom == .phone && inset >= 51
+                // An island sits inside the inset, so a tall inset means the island variant.
+                let island = topInset >= 51
                 Capsule()
                     .stroke(flag.colour.opacity(0.55), lineWidth: 10)
                     .blur(radius: 9)
@@ -211,11 +212,15 @@ struct CircuitRaceFlagOrb: View {
                     .overlay {
                         if !island { Text(verbatim: CircuitL10n.text(flag.title)).font(.system(size: 10, weight: .bold)).foregroundStyle(flag.colour) }
                     }
-                    .position(x: geometry.size.width / 2, y: island ? 30 : inset + 14)
+                    .position(x: geometry.size.width / 2, y: island ? 30 : topInset + 14)
                     .accessibilityLabel(CircuitL10n.text(flag.title))
             }
         }
         .ignoresSafeArea()
+        .background {
+            // Reads the inset on a layer that respects the safe area (the layer above ignores it).
+            Color.clear.onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topInset = $0 }
+        }
         .allowsHitTesting(false)
         .animation(.easeInOut(duration: 0.2), value: flag)
     }
@@ -318,14 +323,16 @@ nonisolated final class CircuitDataRequestScope: @unchecked Sendable {
     let id = UUID()
     let network: URLSession
     init() {
-        let configuration = URLSessionConfiguration.ephemeral
+        let configuration = URLSessionConfiguration.serverEphemeral
         configuration.httpMaximumConnectionsPerHost = 3
         configuration.timeoutIntervalForRequest = 120
         configuration.timeoutIntervalForResource = 180
         configuration.urlCache = nil
         network = URLSession(configuration: configuration)
     }
-    func cancel() { network.invalidateAndCancel() }
+    /// Annule sans invalider : une requête déjà en route peut encore créer sa tâche juste après, et sur une
+    /// session invalidée cela lève une exception qui ferme l'app. La session est libérée avec sa dernière référence.
+    func cancel() { network.getAllTasks { tasks in tasks.forEach { $0.cancel() } } }
 }
 
 actor CircuitFollowTimingService {
@@ -336,52 +343,19 @@ actor CircuitFollowTimingService {
         value.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return value
     }()
-    private let seconds: ISO8601DateFormatter = {
-        let value = ISO8601DateFormatter()
-        value.formatOptions = [.withInternetDateTime]
-        return value
-    }()
 
     private func get<T: Decodable & Sendable>(_ type: T.Type, endpoint: String,
-        session: Int, baseURL: String, token: String?, filters: [URLQueryItem] = []) async throws -> T? {
+        session: Int, baseURL: String, filters: [URLQueryItem] = []) async throws -> T? {
         let url = try CircuitLocalURL.make(base: baseURL, endpoint: endpoint,
             filters: [URLQueryItem(name: "session_key", value: String(session))] + filters)
         return try await CircuitLocalHTTP.shared.decoded(type, url: url, network: network)
     }
 
-    func laps(session: Int, baseURL: String, token: String?) async throws -> CircuitLapTiming {
+    func laps(session: Int, baseURL: String) async throws -> CircuitLapTiming {
         let rows = try await get([CircuitLapWire].self, endpoint: "laps", session: session,
-            baseURL: baseURL, token: token) ?? []
-        var laps: [CircuitTimedLap] = []
-        var sectors: [CircuitSectorEvent] = []
-        var starts: [Int: [Int: Date]] = [:]
-        for row in rows {
-            if let text = row.date_start, let date = formatter.date(from: text) ?? seconds.date(from: text) {
-                starts[row.driver_number, default: [:]][row.lap_number] = date
-            }
-        }
-        for (index, row) in rows.enumerated() {
-            if index % 256 == 0 { try Task.checkCancellation() }
-            let duration = row.lap_duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-            let recoveredStart = duration.flatMap { seconds in
-                starts[row.driver_number]?[row.lap_number + 1]?.addingTimeInterval(-seconds)
-            }
-            guard let start = starts[row.driver_number]?[row.lap_number] ?? recoveredStart else { continue }
-            let eligible = row.is_pit_out_lap != true
-            laps.append(CircuitTimedLap(driver: row.driver_number, number: row.lap_number,
-                start: start.timeIntervalSince1970, duration: duration, eligible: eligible))
-            // Sector availability is estimated from date_start plus cumulative
-            // duration. Never expose a future sector while scrubbing a replay.
-            var elapsed: Double = 0
-            for (sector, value) in [row.duration_sector_1, row.duration_sector_2, row.duration_sector_3].enumerated() {
-                guard let value, value.isFinite, value > 0 else { break }
-                elapsed += value
-                sectors.append(CircuitSectorEvent(driver: row.driver_number, lap: row.lap_number,
-                    sector: sector, duration: value, time: start.timeIntervalSince1970 + elapsed,
-                    eligible: eligible))
-            }
-        }
-        return CircuitLapTiming(laps: laps.sorted { $0.start < $1.start }, sectors: sectors.sorted { $0.time < $1.time })
+            baseURL: baseURL) ?? []
+        try Task.checkCancellation()
+        return CircuitLapTiming(rows: rows)
     }
 
     func miniSectors(session: Int, driver: Int, after: Date?, baseURL: String) async throws -> [CircuitMiniSectorEvent]? {
@@ -393,82 +367,68 @@ actor CircuitFollowTimingService {
             url: url, network: network) else { return nil }
         return rows.compactMap { row in
             guard row.driver_number == driver, row.lap_number > 0,
-                  let date = formatter.date(from: row.date) ?? seconds.date(from: row.date) else { return nil }
+                  let date = AppISO8601.parse(row.date) else { return nil }
             return CircuitMiniSectorEvent(row: row, time: date.timeIntervalSince1970)
         }.sorted { $0.time < $1.time }
     }
 
-    func drivers(session: Int, baseURL: String, token: String?) async throws -> [CircuitReplayDriver] {
+    func drivers(session: Int, baseURL: String) async throws -> [CircuitReplayDriver] {
         try await get([CircuitReplayDriver].self, endpoint: "drivers", session: session,
-            baseURL: baseURL, token: token) ?? []
+            baseURL: baseURL) ?? []
     }
 
-    func raceControl(session: Int, baseURL: String, token: String?, countsTrackLimits: Bool = true) async throws -> CircuitRaceControlHistory {
+    func raceControl(session: Int, baseURL: String, countsTrackLimits: Bool = true) async throws -> CircuitRaceControlHistory {
         let rows = try await get([CircuitRaceControlWire].self, endpoint: "race_control", session: session,
-            baseURL: baseURL, token: token) ?? []
+            baseURL: baseURL) ?? []
         let events = rows.compactMap { row -> CircuitRaceControlEvent? in
-            guard let date = formatter.date(from: row.date) ?? seconds.date(from: row.date) else { return nil }
+            guard let date = AppISO8601.parse(row.date) else { return nil }
             return CircuitRaceControlEvent(time: date.timeIntervalSince1970, wire: row)
         }
         return CircuitRaceControlHistory(events: events, countsTrackLimits: countsTrackLimits)
     }
 
-    func raceStart(session: Int, notBefore: Date?, baseURL: String, token: String?) async throws -> Date? {
+    func raceStart(session: Int, notBefore: Date?, baseURL: String) async throws -> Date? {
         let events = try await get([CircuitRaceStartWire].self, endpoint: "race_control", session: session,
-            baseURL: baseURL, token: token,
+            baseURL: baseURL,
             filters: [URLQueryItem(name: "category", value: "SessionStatus")]) ?? []
         return events.compactMap { event -> Date? in
             guard event.message.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "SESSION STARTED",
-                  let date = formatter.date(from: event.date) ?? seconds.date(from: event.date),
+                  let date = AppISO8601.parse(event.date),
                   notBefore.map({ date >= $0 }) ?? true else { return nil }
             return date
         }.min()
     }
 
-    func startingGrid(session: Int, baseURL: String, token: String?) async throws -> [CircuitStartingGridWire] {
+    func startingGrid(session: Int, baseURL: String) async throws -> [CircuitStartingGridWire] {
         try await get([CircuitStartingGridWire].self, endpoint: "starting_grid", session: session,
-            baseURL: baseURL, token: token) ?? []
+            baseURL: baseURL) ?? []
     }
 
-    func positions(session: Int, after: Date?, before: Date, baseURL: String, token: String?) async throws -> [CircuitReplayPosition] {
+    func positions(session: Int, after: Date?, before: Date, baseURL: String) async throws -> [CircuitReplayPosition] {
         var filters = [URLQueryItem(name: "date<=", value: formatter.string(from: before))]
         if let after { filters.append(URLQueryItem(name: "date>=", value: formatter.string(from: after))) }
         let rows = try await get([CircuitPositionWire].self, endpoint: "position", session: session,
-            baseURL: baseURL, token: token, filters: filters) ?? []
-        return rows.compactMap { row in
-            guard let position = row.position, position > 0,
-                  let date = formatter.date(from: row.date) ?? seconds.date(from: row.date) else { return nil }
-            return CircuitReplayPosition(driverNumber: row.driver_number, position: position, timestamp: date)
-        }
+            baseURL: baseURL, filters: filters) ?? []
+        return rows.compactMap(CircuitReplayPosition.init(wire:))
     }
 
-    func intervals(session: Int, after: Date, before: Date, baseURL: String, token: String?) async throws -> [CircuitIntervalEvent] {
+    func intervals(session: Int, after: Date, before: Date, baseURL: String) async throws -> [CircuitIntervalEvent] {
         let rows = try await get([CircuitIntervalWire].self, endpoint: "intervals", session: session,
-            baseURL: baseURL, token: token,
+            baseURL: baseURL,
             filters: [URLQueryItem(name: "date>=", value: formatter.string(from: after)),
                       URLQueryItem(name: "date<=", value: formatter.string(from: before))]) ?? []
-        return rows.compactMap { row in
-            guard let date = formatter.date(from: row.date) ?? seconds.date(from: row.date) else { return nil }
-            return CircuitIntervalEvent(driver: row.driver_number, time: date.timeIntervalSince1970,
-                gap: row.interval, leaderGap: row.gap_to_leader)
-        }.sorted { $0.time < $1.time }
+        return rows.compactMap(CircuitIntervalEvent.init(wire:)).sorted { $0.time < $1.time }
     }
 
-    func stints(session: Int, baseURL: String, token: String?) async throws -> [CircuitStintWire] {
+    func stints(session: Int, baseURL: String) async throws -> [CircuitStintWire] {
         try await get([CircuitStintWire].self, endpoint: "stints", session: session,
-            baseURL: baseURL, token: token) ?? []
+            baseURL: baseURL) ?? []
     }
 
-    func pits(session: Int, baseURL: String, token: String?) async throws -> [CircuitPitEvent] {
+    func pits(session: Int, baseURL: String) async throws -> [CircuitPitEvent] {
         let rows = try await get([CircuitPitWire].self, endpoint: "pit", session: session,
-            baseURL: baseURL, token: token) ?? []
-        return rows.compactMap { row in
-            guard let date = formatter.date(from: row.date) ?? seconds.date(from: row.date) else { return nil }
-            return CircuitPitEvent(driver: row.driver_number,
-                time: date.timeIntervalSince1970 + max(0, row.lane_duration ?? row.pit_duration ?? 0),
-                stopped: row.stop_duration.map { $0 > 0 }, lap: row.lap_number,
-                entryTime: date.timeIntervalSince1970, laneDuration: row.lane_duration ?? row.pit_duration)
-        }.sorted { $0.time < $1.time }
+            baseURL: baseURL) ?? []
+        return rows.compactMap(CircuitPitEvent.init(wire:)).sorted { $0.time < $1.time }
     }
 
     func progress(session: Int, baseURL: String) async throws -> [CircuitSessionProgressWire]? {
@@ -489,38 +449,108 @@ actor CircuitFollowTimingService {
         let url = try CircuitLocalURL.make(base: baseURL, endpoint: "tyres",
             filters: [URLQueryItem(name: "session_key", value: String(session))])
         guard let rows = try await CircuitLocalHTTP.shared.archiveTyres(url: url, network: network) else { return nil }
-        return rows.compactMap { row in
-            guard let date = formatter.date(from: row.date) ?? seconds.date(from: row.date) else { return nil }
-            return CircuitTyreEvent(driver: row.driver_number, time: date.timeIntervalSince1970,
-                compound: row.compound, age: row.tyre_age, stint: row.stint_number, isNew: row.is_new)
-        }.sorted { $0.time < $1.time }
+        return rows.compactMap(CircuitTyreEvent.init(wire:)).sorted { $0.time < $1.time }
     }
 
-    func telemetry(session: Int, driver: Int, after: Date, before: Date, baseURL: String, token: String?) async throws -> [CircuitTelemetryEvent] {
+    func telemetry(session: Int, driver: Int, after: Date, before: Date, baseURL: String) async throws -> [CircuitTelemetryEvent] {
         let rows = try await get([CircuitTelemetryWire].self, endpoint: "car_data", session: session,
-            baseURL: baseURL, token: token,
+            baseURL: baseURL,
             filters: [URLQueryItem(name: "driver_number", value: String(driver)),
                       URLQueryItem(name: "date>=", value: formatter.string(from: after)),
                       URLQueryItem(name: "date<", value: formatter.string(from: before))]) ?? []
-        return rows.compactMap { row in
-            guard row.driver_number == driver,
-                  let date = formatter.date(from: row.date) ?? seconds.date(from: row.date),
-                  date >= after, date < before else { return nil }
-            let drs: Bool?
-            switch row.drs {
-            case 0, 1, 8: drs = false
-            case 10, 12, 14: drs = true
-            default: drs = nil
-            }
-            return CircuitTelemetryEvent(driver: row.driver_number, time: date.timeIntervalSince1970,
-                speed: row.speed.flatMap { $0 >= 0 ? $0 : nil }, drs: drs,
-                rpm: row.rpm.flatMap { $0 >= 0 ? $0 : nil },
-                gear: row.n_gear.flatMap { (0...8).contains($0) ? $0 : nil },
-                throttle: row.throttle.flatMap { (0...100).contains($0) ? $0 : nil },
-                brake: row.brake?.pressed, rawDRS: row.drs)
-        }.sorted { $0.time < $1.time }
+        return rows.filter { $0.driver_number == driver }.compactMap(CircuitTelemetryEvent.init(wire:))
+            .filter { $0.time >= after.timeIntervalSince1970 && $0.time < before.timeIntervalSince1970 }
+            .sorted { $0.time < $1.time }
     }
 
+}
+
+// MARK: - Conversions partagées (archives et direct)
+
+nonisolated extension CircuitLapTiming {
+    init(rows: [CircuitLapWire]) {
+        var laps: [CircuitTimedLap] = []
+        var sectors: [CircuitSectorEvent] = []
+        var starts: [Int: [Int: Date]] = [:]
+        for row in rows {
+            if let text = row.date_start, let date = AppISO8601.parse(text) {
+                starts[row.driver_number, default: [:]][row.lap_number] = date
+            }
+        }
+        for row in rows {
+            let duration = row.lap_duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            let recoveredStart = duration.flatMap { seconds in
+                starts[row.driver_number]?[row.lap_number + 1]?.addingTimeInterval(-seconds)
+            }
+            guard let start = starts[row.driver_number]?[row.lap_number] ?? recoveredStart else { continue }
+            let eligible = row.is_pit_out_lap != true
+            laps.append(CircuitTimedLap(driver: row.driver_number, number: row.lap_number,
+                start: start.timeIntervalSince1970, duration: duration, eligible: eligible))
+            // Sector availability is estimated from date_start plus cumulative
+            // duration. Never expose a future sector while scrubbing a replay.
+            var elapsed: Double = 0
+            for (sector, value) in [row.duration_sector_1, row.duration_sector_2, row.duration_sector_3].enumerated() {
+                guard let value, value.isFinite, value > 0 else { break }
+                elapsed += value
+                sectors.append(CircuitSectorEvent(driver: row.driver_number, lap: row.lap_number,
+                    sector: sector, duration: value, time: start.timeIntervalSince1970 + elapsed,
+                    eligible: eligible))
+            }
+        }
+        self.init(laps: laps.sorted { $0.start < $1.start }, sectors: sectors.sorted { $0.time < $1.time })
+    }
+}
+
+nonisolated extension CircuitReplayPosition {
+    init?(wire row: CircuitPositionWire) {
+        guard let position = row.position, position > 0,
+              let date = AppISO8601.parse(row.date) else { return nil }
+        self.init(driverNumber: row.driver_number, position: position, timestamp: date)
+    }
+}
+
+nonisolated extension CircuitIntervalEvent {
+    init?(wire row: CircuitIntervalWire) {
+        guard let date = AppISO8601.parse(row.date) else { return nil }
+        self.init(driver: row.driver_number, time: date.timeIntervalSince1970,
+            gap: row.interval, leaderGap: row.gap_to_leader)
+    }
+}
+
+nonisolated extension CircuitPitEvent {
+    init?(wire row: CircuitPitWire) {
+        guard let date = AppISO8601.parse(row.date) else { return nil }
+        self.init(driver: row.driver_number,
+            time: date.timeIntervalSince1970 + max(0, row.lane_duration ?? row.pit_duration ?? 0),
+            stopped: row.stop_duration.map { $0 > 0 }, lap: row.lap_number,
+            entryTime: date.timeIntervalSince1970, laneDuration: row.lane_duration ?? row.pit_duration)
+    }
+}
+
+nonisolated extension CircuitTyreEvent {
+    init?(wire row: CircuitTyreWire) {
+        guard let date = AppISO8601.parse(row.date) else { return nil }
+        self.init(driver: row.driver_number, time: date.timeIntervalSince1970,
+            compound: row.compound, age: row.tyre_age, stint: row.stint_number, isNew: row.is_new)
+    }
+}
+
+nonisolated extension CircuitTelemetryEvent {
+    init?(wire row: CircuitTelemetryWire) {
+        guard let date = AppISO8601.parse(row.date) else { return nil }
+        let drs: Bool?
+        switch row.drs {
+        case 0, 1, 8: drs = false
+        case 10, 12, 14: drs = true
+        default: drs = nil
+        }
+        self.init(driver: row.driver_number, time: date.timeIntervalSince1970,
+            speed: row.speed.flatMap { $0 >= 0 ? $0 : nil }, drs: drs,
+            rpm: row.rpm.flatMap { $0 >= 0 ? $0 : nil },
+            gear: row.n_gear.flatMap { (0...8).contains($0) ? $0 : nil },
+            throttle: row.throttle.flatMap { (0...100).contains($0) ? $0 : nil },
+            brake: row.brake?.pressed, rawDRS: row.drs)
+    }
 }
 
 /// Appearance is measured in wall time: pause and replay speed do not interrupt

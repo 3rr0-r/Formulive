@@ -20,11 +20,13 @@ struct CircuitCalibrationRecord: Decodable {
             return abs(matrix[0][0] * matrix[1][1] - matrix[0][1] * matrix[1][0]) > 1e-12
         }
     }
+    struct Quality: Decodable { let sufficient_data: Bool?; let p95_distance_meters: Double? }
     let metadata: Metadata
     let year: Int
     let status: String
     let source: Source?
     let transform: Transform?
+    let quality: Quality?
 }
 
 /// Bundle calibration records are decoded once, including year subfolders.
@@ -97,6 +99,18 @@ enum CircuitCalibrationLibrary {
         return result
     }
 
+    /// Calage d'une autre saison réutilisable comme repli : même règle que le serveur (`API.md`).
+    static func previous(year: Int, circuitKey: Int?) throws -> CircuitCalibrationRecord? {
+        guard let circuitKey else { return nil }
+        return try records().filter { record in
+            guard record.year == year, record.source?.circuit_key == circuitKey,
+                  record.transform?.isUsable == true else { return false }
+            if record.status == "validated" { return true }
+            return (record.status == "sufficient_data" || record.quality?.sufficient_data == true)
+                && (record.quality?.p95_distance_meters ?? .infinity) <= 8
+        }.min { ($0.status == "validated" ? 0 : 1) < ($1.status == "validated" ? 0 : 1) }
+    }
+
     static func nearest(circuit: FIACircuit, year: Int, circuitKey: Int?) throws -> CircuitCalibrationRecord {
         var query = identity(for: circuit, year: year)
         query.circuitKey = circuitKey ?? query.circuitKey
@@ -148,18 +162,16 @@ enum CircuitLocationError: LocalizedError {
 actor CircuitLocationService {
     private let network: URLSession
     private let fractional = ISO8601DateFormatter()
-    private let wholeSeconds = ISO8601DateFormatter()
 
     init(network: URLSession) {
         self.network = network
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        wholeSeconds.formatOptions = [.withInternetDateTime]
     }
 
     private var sessionDrivers: [Int: [Int]] = [:]
 
     func fetch(session: Int, driver: Int?, after: Date, before: Date, transform: CircuitCalibrationRecord.Transform,
-               baseURL: String, token: String?) async throws -> [Int: [CircuitLocationSample]] {
+               baseURL: String) async throws -> [Int: [CircuitLocationSample]] {
         guard session > 0, before > after else { return [:] }
         if driver == nil {
             let batchURL = try CircuitLocalURL.make(base: baseURL, endpoint: "location_batch", filters: [
@@ -184,7 +196,7 @@ actor CircuitLocationService {
             for number in sessionDrivers[session] ?? [] {
                 try Task.checkCancellation()
                 let samples = try await fetch(session: session, driver: number, after: after, before: before,
-                    transform: transform, baseURL: baseURL, token: token)
+                    transform: transform, baseURL: baseURL)
                 for (key, value) in samples { result[key] = value }
             }
             return result
@@ -200,6 +212,12 @@ actor CircuitLocationService {
         return try transformed(rows, session: session, driver: driver, after: after, before: before, transform: transform)
     }
 
+    /// Lignes reçues par le flux en direct : mêmes validations que les fenêtres d'archives.
+    func samples(_ rows: [CircuitLocationWire], session: Int,
+                 transform: CircuitCalibrationRecord.Transform) throws -> [Int: [CircuitLocationSample]] {
+        try transformed(rows, session: session, driver: nil, after: .distantPast, before: .distantFuture, transform: transform)
+    }
+
     private func transformed(_ rows: [CircuitLocationWire], session: Int, driver: Int?,
         after: Date, before: Date, transform: CircuitCalibrationRecord.Transform) throws -> [Int: [CircuitLocationSample]] {
         var result: [Int: [CircuitLocationSample]] = [:]
@@ -210,7 +228,7 @@ actor CircuitLocationService {
             guard row.session_key == session, (driver == nil || row.driver_number == driver),
                   let x = row.x, let y = row.y, x.isFinite, y.isFinite,
                   x != 0 || y != 0,
-                  let date = fractional.date(from: row.date) ?? wholeSeconds.date(from: row.date) else { continue }
+                  let date = AppISO8601.parse(row.date) else { continue }
             // Validate the response locally as well as in the URL.
             guard date >= after, date < before else { continue }
             let xx = m[0][0] * x + m[0][1] * y + t[0]
@@ -249,5 +267,5 @@ enum CircuitCarInterpolator {
 
 
 
-// MARK: - OPENF1 SESSION SELECTOR MODELS
+// MARK: - SESSION SELECTOR MODELS
 // ============================================================

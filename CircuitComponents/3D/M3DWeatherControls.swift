@@ -4,11 +4,24 @@ struct M3DWeatherControls: View {
     @Bindable var state: M3DWeatherState
     var body: some View {
         VStack(alignment: .leading,spacing: 10) {
-            Picker(M3DWeatherText.text("Weather layer"),selection: $state.layer) {
+            HStack(spacing: 8) {
                 ForEach(M3DWeatherLayer.allCases) { layer in
-                    Label(layer.title,systemImage: layer.symbol).tag(layer)
+                    let selected = state.layer == layer
+                    Button { state.layer = layer } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: layer.symbol).font(.system(size: 18, weight: .semibold))
+                            Text(layer.title).font(.caption2).lineLimit(1).minimumScaleFactor(0.7)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 8)
+                        .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                        .background(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(M3DWeatherText.text("Weather layer") + ": " + layer.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-            }.pickerStyle(.menu)
+            }
             if M3DWeatherDebugOptions.enabled && state.layer == .wind {
                 M3DWindDebugControls()
             }

@@ -15,6 +15,35 @@ nonisolated enum AppDownloadKind: String, CaseIterable, Sendable, Identifiable {
     }
 }
 
+/// Ce que voit l'utilisateur : des catégories, jamais des fichiers.
+nonisolated enum AppDownloadCategory: String, CaseIterable, Identifiable, Sendable {
+    case circuitMaps, raceData, temporary
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .circuitMaps: return "Circuit maps"
+        case .raceData: return "Race data"
+        case .temporary: return "Temporary data"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .circuitMaps: return "map"
+        case .raceData: return "flag.checkered"
+        case .temporary: return "clock.arrow.circlepath"
+        }
+    }
+}
+extension AppDownloadKind {
+    nonisolated var category: AppDownloadCategory {
+        switch self {
+        case .maps2D, .maps3D: return .circuitMaps
+        case .json, .metadata: return .raceData
+        case .network: return .temporary
+        }
+    }
+}
+
 nonisolated struct AppDownloadItem: Identifiable, Sendable {
     let id: String
     let name: String
@@ -149,10 +178,10 @@ struct AppDownloadedDataView: View {
         let kind: AppDownloadKind?
         let title: String
     }
+    @Environment(\.appSettingsPanel) private var isPanel
     @State private var items: [AppDownloadItem] = []
     @State private var busy = false
     @State private var loaded = false
-    @State private var syncStatus = ""
     @State private var removal: Removal?
     @State private var errorMessage: String?
 
@@ -163,52 +192,42 @@ struct AppDownloadedDataView: View {
 
     var body: some View {
         List {
-            Section {
-                LabeledContent(text("Total downloaded"), value: size(items.reduce(0) { $0 + $1.bytes }))
-                Text(text("Local data is used immediately. Updates are checked in the background at launch."))
-                    .font(.footnote).foregroundStyle(.secondary)
-                if !syncStatus.isEmpty { Text(verbatim: syncStatus).font(.footnote).foregroundStyle(.secondary) }
-            }
-            if loaded && items.isEmpty {
-                Text(text("No downloaded data")).foregroundStyle(.secondary)
-            }
-            ForEach(AppDownloadKind.allCases) { kind in
-                let group = items.filter { $0.kind == kind }
-                if !group.isEmpty {
-                    Section {
-                        ForEach(group) { item in
+            SettingsRows {
+                Section {
+                    LabeledContent(text("Total downloaded"), value: size(items.reduce(0) { $0 + $1.bytes }))
+                }
+                if loaded && items.isEmpty {
+                    Text(text("No downloaded data")).foregroundStyle(.secondary)
+                }
+                Section {
+                    ForEach(AppDownloadCategory.allCases) { category in
+                        let group = items.filter { $0.kind.category == category }
+                        if !group.isEmpty {
                             HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(verbatim: text(item.name)).lineLimit(2)
-                                    Text(verbatim: text(item.detail)).font(.caption).foregroundStyle(.secondary)
-                                    Text(verbatim: size(item.bytes)).font(.caption).monospacedDigit()
-                                }
+                                Label(text(category.title), systemImage: category.symbol)
                                 Spacer()
+                                Text(verbatim: size(group.reduce(0) { $0 + $1.bytes })).foregroundStyle(.secondary).monospacedDigit()
                                 Button(role: .destructive) {
-                                    removal = Removal(ids: [item.id], kind: nil, title: item.name)
+                                    removal = Removal(ids: Set(group.map(\.id)), kind: nil, title: category.title)
                                 } label: { Image(systemName: "trash") }
                                 .buttonStyle(.borderless)
-                                .accessibilityLabel(text("Delete") + " " + item.name)
+                                .accessibilityLabel(text("Delete") + " " + text(category.title))
                             }
                         }
-                        Button(text("Delete this category"), role: .destructive) {
-                            removal = Removal(ids: nil, kind: kind, title: text(kind.title))
-                        }
-                    } header: {
-                        Text(text(kind.title) + " · " + size(group.reduce(0) { $0 + $1.bytes }))
                     }
                 }
-            }
-            if !items.isEmpty {
-                Section {
-                    Button(text("Delete all downloaded data"), role: .destructive) {
-                        removal = Removal(ids: nil, kind: nil, title: text("All downloaded data"))
+                if !items.isEmpty {
+                    Section {
+                        Button(text("Delete all downloaded data"), role: .destructive) {
+                            removal = Removal(ids: nil, kind: nil, title: text("All downloaded data"))
+                        }
+                    } footer: {
+                        Text(text("Deleted files are downloaded again when needed. An internet connection may be required. Settings are kept."))
                     }
-                } footer: {
-                    Text(text("Deleted files are downloaded again when needed. An internet connection may be required. Settings are kept."))
                 }
             }
         }
+        .settingsForm(isPanel)
         .disabled(busy)
         .navigationTitle(text("Downloaded data"))
         .toolbar {
@@ -232,7 +251,6 @@ struct AppDownloadedDataView: View {
 
     private func refresh() async {
         items = await AppDownloadStorage.shared.inventory()
-        syncStatus = await AppResourceSync.shared.status
         loaded = true
     }
     private func delete(_ request: Removal) {

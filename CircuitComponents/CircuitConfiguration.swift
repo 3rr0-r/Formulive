@@ -7,27 +7,18 @@ import CryptoKit
 // ============================================================
 // MARK: - SERVEUR : configuration globale dans FormuliveApp.swift
 // AppServerConfig fournit l'adresse et les ports de tous les services.
-// Set false for archive-only tests, or add Xcode launch arguments:
-// -CircuitDisableOpenF1Fallback YES
-nonisolated let CIRCUIT_ALLOW_OPENF1_FALLBACK = false
 // Plusieurs essais avant de considérer une réponse archives comme indisponible.
 nonisolated let CIRCUIT_ARCHIVE_REQUEST_ATTEMPTS = 5
 // Les catalogues échoués reprennent tant que la vue est visible et active.
 nonisolated let CIRCUIT_METADATA_RETRY_MAX_SECONDS: Double = 60
-
-nonisolated enum CircuitDataPolicy {
-    static var allowsOpenF1Fallback: Bool {
-        CIRCUIT_ALLOW_OPENF1_FALLBACK && !UserDefaults.standard.bool(forKey: "CircuitDisableOpenF1Fallback")
-    }
-}
 
 nonisolated enum CircuitSourceRoutingError: LocalizedError, Sendable {
     case sourceChanged
     case archivesOnly(String)
     var errorDescription: String? {
         switch self {
-        case .sourceChanged: return CircuitL10n.text("Switching this session entirely to local OpenF1.")
-        case .archivesOnly(let detail): return CircuitL10n.format("Archives unavailable; OpenF1 fallback disabled: %@", detail)
+        case .sourceChanged: return CircuitL10n.text("Reloading this session from the server.")
+        case .archivesOnly(let detail): return CircuitL10n.format("Server unavailable: %@", detail)
         }
     }
 }
@@ -66,11 +57,11 @@ nonisolated let CIRCUIT_HALFTONE_DOT_COLOR = Color(white: 0.135)
 // Vitesse : 0 = motif fixe, 0.5 = deux fois plus lent, 2 = deux fois plus rapide.
 nonisolated let CIRCUIT_HALFTONE_SPEED: Double = 1.0
 // Debug uniquement dans le code : afficher le compteur des minutes chargées.
-nonisolated let CIRCUIT_DEBUG_LOADING = false
+nonisolated var CIRCUIT_DEBUG_LOADING: Bool { AppDebug.isOn(AppDebug.Key.loading) }
 // Console Xcode : débit par réponse HTTP, uniquement dans les builds DEBUG.
-nonisolated let CIRCUIT_DEBUG_NETWORK_SPEED = true
+nonisolated var CIRCUIT_DEBUG_NETWORK_SPEED: Bool { AppDebug.isOn(AppDebug.Key.network) }
 // true: cycle through every driver-information page, using labelled empty placeholders.
-nonisolated let CIRCUIT_DEBUG_DRIVER_PAGES = false
+nonisolated var CIRCUIT_DEBUG_DRIVER_PAGES: Bool { AppDebug.isOn(AppDebug.Key.driverPages) }
 // Display duration per information page, in real seconds (also used in debug mode).
 nonisolated let CIRCUIT_DRIVER_PAGE_DURATION_SECONDS: Double = 30
 // nil: bundled forecasts. StrategyServer: send the exact visible cursor, also
@@ -120,7 +111,7 @@ enum CircuitOverlayFilter: String, CaseIterable, Identifiable, Hashable {
     var icon: String {
         switch self {
         case .controlLine: return "flag.checkered"
-        case .sectors: return "square.split.3x1"
+        case .sectors: return "rectangle.split.3x1"
         case .corners: return "arrow.turn.down.right"
         case .speedTrap: return "speedometer"
         case .overtake: return "arrow.right.arrow.left"
@@ -149,8 +140,8 @@ nonisolated enum CircuitDrawingStyle {
 }
 
 nonisolated enum CircuitSceneTransition {
-    static let handoffDuration: Double = 0.45
-    static let reliefDuration: Double = 1.35
+    static let handoffDuration: Double = 0.3 // fondu 2D↔3D à plat uniquement : l'inclinaison se fait ensuite entièrement en 3D
+    static let reliefDuration: Double = 1.8
 }
 
 nonisolated enum Circuit3DBuildingStyle {

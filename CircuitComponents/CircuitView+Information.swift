@@ -79,8 +79,7 @@ extension CircuitView {
         .preferredColorScheme(.dark)
     }
 
-    /// Fixed header: the circuit name, event and year form a large drag target
-    /// for expanding the sheet to its large detent.
+    /// Fixed header, outside the scroll view: dragging it moves the native sheet.
     @ViewBuilder
     func circuitInfoGrabHeader(
         _ circuit: FIACircuit
@@ -120,29 +119,6 @@ extension CircuitView {
         .padding(.top, 22)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .contentShape(Rectangle())
-        .gesture(circuitInfoHeaderDragGesture)
-        .accessibilityAction(named: Text(verbatim: CircuitL10n.text("Expand circuit information"))) {
-            expandCircuitInfoFromHeader()
-        }
-    }
-
-    var circuitInfoHeaderDragGesture: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .onChanged { value in
-                let vertical = value.translation.height
-                let horizontal = value.translation.width
-                guard vertical < -24,
-                      abs(vertical) > abs(horizontal) * 1.15 else { return }
-                expandCircuitInfoFromHeader()
-            }
-    }
-
-    func expandCircuitInfoFromHeader() {
-        guard circuitInfoDetent != .large else { return }
-        withAnimation(.easeInOut(duration: 0.28)) {
-            circuitInfoDetent = .large
-        }
     }
 
     // ========================================================
@@ -176,39 +152,54 @@ extension CircuitView {
     // MARK: - SESSION LAYOUT, PLAYBACK AND STANDINGS
     // ========================================================
 
-    func upperHalfCircuitRect(in size: CGSize) -> CGRect {
-        let top: CGFloat = circuitCommandsAreVisible ? min(76, size.height * 0.2) : 12
-        let right: CGFloat = circuitCommandsAreVisible && selectedCircuitSession != nil ? 68 : 0
-        return CGRect(
-            x: 0, y: top,
-            width: max(size.width - right, 80),
-            height: max(size.height * 0.5 - top - 16, 1)
-        )
-    }
-
-    func circuitSceneRect(in size: CGSize) -> CGRect {
-        // Session paddock and overview share the same reserved camera rectangle.
-        // Changing only the zoom avoids a full-width detour on open/close.
-        if isPaddockExpanded, selectedCircuitSession == nil {
-            return CGRect(origin: .zero, size: size)
-        }
-        if isCircuitInfoPresented, let circuitInfoSceneRect {
-            return circuitInfoSceneRect
-        }
-        let top: CGFloat = circuitCommandsAreVisible ? min(76, size.height * 0.2) : 12
-        let bottom: CGFloat = areCircuitControlsVisible
-            ? (followedDriverNumber == nil ? min(120, size.height * 0.32) : min(205, size.height * 0.42))
-            : (followedDriverNumber == nil ? 52 : min(140, size.height * 0.3))
-        let right: CGFloat = circuitCommandsAreVisible && selectedCircuitSession != nil ? 68 : 0
-        return CGRect(
-            x: 0, y: top,
-            width: max(size.width - right, 80),
-            height: max(size.height - top - bottom, 80)
-        )
-    }
-
     var circuitCommandsAreVisible: Bool {
         selectedCircuitSession == nil || areCircuitControlsVisible
     }
 
+
+    func circuitInfoCard(
+        _ circuit: FIACircuit
+    ) -> some View {
+        CircuitFactsInfographic(
+            circuit: circuit,
+            facts: circuitFactsByID[circuitIdentifier(circuit)],
+            loadingError: circuitFactsError,
+            detent: $circuitInfoDetent
+        )
+    }
+
+    @MainActor
+    func loadInfographicStatistics(for circuits: [FIACircuit]) {
+        do {
+            let catalog: CircuitFactsCollection
+            if let cached = circuitFactsCatalog {
+                catalog = cached
+            } else {
+                catalog = try CircuitFactsLoader.load()
+                circuitFactsCatalog = catalog
+            }
+
+            var prepared: [String: CircuitFactsSnapshot] = [:]
+            for circuit in circuits {
+                guard let record = CircuitFactsLoader.matching(
+                    circuit,
+                    in: catalog
+                ) else { continue }
+
+                prepared[circuitIdentifier(circuit)] = CircuitFactsSnapshot(
+                    record: record,
+                    upToYear: circuit.metadata.year,
+                    sourceSeason: catalog.season
+                )
+            }
+            circuitFactsByID = prepared
+            circuitFactsError = nil
+        } catch {
+            // Statistics errors do not prevent the circuit from rendering.
+            // No Melbourne constants are used as a fallback for another track.
+            circuitFactsByID = [:]
+            circuitFactsError = "Unable to load circuitinfos.json: "
+                + error.localizedDescription
+        }
+    }
 }

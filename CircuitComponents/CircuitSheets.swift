@@ -604,7 +604,7 @@ struct CircuitWeekendTyreSheet: View {
             do {
                 let service = CircuitFollowTimingService(network: network)
                 let value = try await service.tyreSets(session: sessionKey, driver: driver.driverNumber,
-                    before: replayDate, baseURL: CircuitOpenF1Config.baseURL)
+                    before: replayDate, baseURL: CircuitLiveTimingConfig.baseURL)
                 try Task.checkCancellation()
                 snapshot = value; loadedDate = replayDate; loadedScope = scope
                 message = value == nil ? "Weekend history unavailable with the current source." : nil

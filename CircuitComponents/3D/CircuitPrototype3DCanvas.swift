@@ -68,9 +68,13 @@ struct CircuitPrototype3DCanvas: View, Animatable {
     var focusScale: Double
     // Camera fitting uses this rectangle; drawing uses the full page Canvas.
     var sceneRect: CGRect
+    // Panneau lumière/météo ouvert : le circuit remonte dans la moitié haute si la vue est par défaut.
+    var pushedUp: Bool
 
 
     let onTap: (CGPoint) -> Bool
+    /// Glissement horizontal sur les stands zoomés : déplacement, déplacement prévu, terminé.
+    let onPaddockPan: (CGFloat, CGFloat, Bool) -> Void
     let onDriver: (Int) -> Bool
     @Environment(\.scenePhase) private var scenePhase
     @State private var environment: M3DEnvironment?
@@ -84,6 +88,7 @@ struct CircuitPrototype3DCanvas: View, Animatable {
     @AppStorage("prototypeBuildingsEnabled") private var buildings = true
     @AppStorage("prototypeEstimatedEnabled") private var estimated = true
     @AppStorage("prototypeTerrainEnabled") private var terrain = true
+    @AppStorage("circuitBuildingsHideTrack") private var buildingsHideTrack = true
 
     // Both weather and the sun read this exact instant, including replay time.
     var sceneInstant: Date {
@@ -151,8 +156,9 @@ struct CircuitPrototype3DCanvas: View, Animatable {
         ZStack(alignment: .bottomLeading) {
             if let environment, let groundMap {
                 M3DLiveRenderer(input: self, environment: environment, groundMap: groundMap,
-                    options: M3DOptions(green: green, buildings: buildings, estimated: estimated, terrain: terrain, realisticSunlight: realisticSunlight),
-                    active: scenePhase == .active && wallpaperIsVisible && (wantsThreeD || inputIsReturning))
+                    options: M3DOptions(green: green, buildings: buildings, estimated: estimated, terrain: terrain, realisticSunlight: realisticSunlight,
+                        buildingsHideTrack: buildingsHideTrack),
+                    active: scenePhase != .background && wallpaperIsVisible && (wantsThreeD || inputIsReturning))
             } else if let failure {
                 Text(failure).foregroundStyle(.orange).padding()
             } else {
@@ -163,7 +169,9 @@ struct CircuitPrototype3DCanvas: View, Animatable {
                 Text(verbatim: solarFailure).font(.caption).foregroundStyle(.orange)
                     .padding(.bottom, 28).padding(.horizontal, 8).allowsHitTesting(false)
             }
-            Text("3D · © OpenStreetMap · Mapzen/Tilezen")
+            Text(verbatim: "3D · © OpenStreetMap · Mapzen/Tilezen" + ((environment?.landmarkCredits ?? []).isEmpty ? ""
+                    : " · CC BY 4.0 : " + (environment?.landmarkCredits ?? []).joined(separator: ", ")))
+                .lineLimit(1).minimumScaleFactor(0.6)
                 .font(.system(size: 9)).foregroundStyle(.white.opacity(0.75))
                 .padding(6).background(.black.opacity(0.4)).allowsHitTesting(false)
         }
@@ -175,7 +183,7 @@ struct CircuitPrototype3DCanvas: View, Animatable {
             }
         }
         .task(id: "weather|\(circuit.menuID)|\(solarLocation?.latitude ?? 0)|\(solarLocation?.longitude ?? 0)|\(weatherRadius)|\(M3DWeatherHTTP.dayKey(sceneInstant))|\(solarClock.weather.layer.rawValue)|\(solarClock.weather.retry)|\(wantsThreeD)|\(grid != nil)|\(scenePhase)|\(AppServerConfig.dataServerBaseURL)") {
-            guard wantsThreeD, grid == nil, scenePhase == .active, solarClock.weather.layer != .none,
+            guard wantsThreeD, grid == nil, scenePhase != .background, solarClock.weather.layer != .none,
                   let solarLocation, environment != nil else { return }
             var retryDelay = 60
             while !Task.isCancelled {
@@ -205,7 +213,10 @@ struct CircuitPrototype3DCanvas: View, Animatable {
                 let surface: CircuitPreparedMap
                 if let geographicMap { surface = geographicMap }
                 else { surface = try await PrototypeMapServer.shared.background(for: circuit) }
-                let loaded = try await PrototypeMapServer.shared.environment(for: circuit)
+                var loaded = try await PrototypeMapServer.shared.environment(for: circuit)
+                try Task.checkCancellation()
+                // Le relief du serveur suit les fonds marins : la mer doit rester plate.
+                loaded.terrain = await M3DWaterField.levelledSea(loaded.terrain, mapping: loaded.mapping, map: surface)
                 try Task.checkCancellation()
                 groundMap = surface; environment = loaded
             } catch is CancellationError {} catch { failure = error.localizedDescription; onSceneFailure(error.localizedDescription) }
